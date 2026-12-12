@@ -1,0 +1,133 @@
+drift = "0.3"
+id = "science-interval"
+intent = "Verify bit-exact IEEE-754 outward rounding (0.1+0.2, residual-underflow product, subnormal underflow, finite overflow saturation vs reject), IEEE-1788 extended multiplication/division/div_split, tight square/pow_int/sqrt bounds, subnormal midpoint containment, dot and interval Newton exact endpoints, asymmetric Uncertainty propagation and non-enclosing rejection, and fail-closed policies."
+
+[use]
+profile = "science-api@1"
+
+[scope]
+surface = "science.interval"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = [
+  "interval/interval.v", "interval/rounding.v", "interval/ops.v", "interval/uncertainty.v",
+  "interval/interval_test.v", "interval/interval_laws_test.v",
+]
+
+[cases.outward-add-sub-bit-pinned-and-nearest-non-enclosing]
+at = ["unit"]
+writes = []
+when.operation = "add_sub_outward_bits"
+when.float_input = 0.1
+when.float_arg = 0.2
+then.ok = true
+then.error_code = ""
+then.text_output = "0x3fd3333333333333:0x3fd3333333333334|guar=true|near=false"
+
+[cases.outward-mul-residual-underflow-subnormal-and-zero-entire]
+at = ["unit"]
+writes = []
+when.operation = "mul_adversarial_and_quadrants"
+when.samples = [-2.0, 3.0]
+when.samples_b = [-4.0, 5.0]
+then.ok = true
+then.error_code = ""
+then.items = [-12.0, 15.0, 0.0, 0.0]
+then.text_output = "res=0x0010000000000002:0x0010000000000003|sub=0x0000000000000000:0x0000000000000001"
+
+[cases.outward-div-and-zero-reject]
+at = ["unit"]
+writes = []
+when.operation = "div_zero_reject"
+when.samples = [1.0, 2.0]
+when.samples_b = [-1.0, 1.0]
+then.ok = false
+then.error_code = "231505"
+then.category = "invalid_input"
+
+[cases.extended-div-split-interior-endpoint-and-zero-zero]
+at = ["unit"]
+writes = []
+when.operation = "div_extended_all_cases"
+when.samples = [1.0, 2.0]
+when.samples_b = [-2.0, 4.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "split=true:-0.5:0.25|pos=false:0.25:+inf|neg=false:-inf:-0.5|zz=empty_domain"
+
+[cases.square-tighter-than-self-mul]
+at = ["unit"]
+writes = []
+when.operation = "square_tight"
+when.samples = [-2.0, 3.0]
+then.ok = true
+then.error_code = ""
+then.items = [0.0, 9.0, -6.0, 9.0]
+
+[cases.sqrt-bit-pinned-outward-and-negative-domain-reject]
+at = ["unit"]
+writes = []
+when.operation = "sqrt_domain"
+when.samples = [2.0, 4.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "lo=0x3ff6a09e667f3bcc|hi=2|neg_err=231507"
+
+[cases.pow-int-even-odd-and-zero-domain]
+at = ["unit"]
+writes = []
+when.operation = "pow_int_bounds"
+when.samples = [-2.0, 3.0]
+then.ok = true
+then.error_code = ""
+then.items = [0.0, 9.0, -8.0, 27.0]
+then.text_output = "zero_zero=231507|zero_neg=231505"
+
+[cases.set-algebra-finite-contains-and-subnormal-midpoint]
+at = ["unit"]
+writes = []
+when.operation = "set_contains_midpoint"
+then.ok = true
+then.error_code = ""
+then.items = [1.0, 6.0, 2.0, 4.0]
+then.text_output = "inf_in=false|sub_mid=0x0000000000000001|empty_abs=true"
+
+[cases.dot-and-interval-newton-exact-endpoints]
+at = ["unit"]
+writes = []
+when.operation = "dot_and_newton"
+when.samples = [1.0, 2.0, 1.5, 0.25]
+when.samples_b = [2.0, 4.0]
+then.ok = true
+then.error_code = ""
+then.items = [1.375, 1.4375, 5.0, 14.0]
+then.text_output = "reject_zero_df=231505"
+
+[cases.uncertainty-asymmetric-sub-negative-partial-and-rss-reject]
+at = ["unit"]
+writes = []
+when.operation = "uncertainty_asymmetric"
+when.samples = [10.0, 1.0, 2.0]
+when.samples_b = [3.0, 4.0, 5.0]
+then.ok = true
+then.error_code = ""
+then.items = [7.0, 6.0, 6.0, 13.0, 5.0, 7.0]
+then.text_output = "rss_to_iv=231508|mismatch=231508|prop_wc=231508|len=231509"
+
+[cases.overflow-saturate-vs-reject-and-zero-value-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "interval_zero_and_overflow"
+then.ok = false
+then.error_code = "231501"
+then.category = "invalid_input"
+then.text_output = "pol=231501|uninit=231502|inv=231503|empty=231504|ovf_rej=231506|ovf_ext=overflow_extended"
+
+[approval]
+behavior_ref = "dr2b:a989def5cbe9"
+assurance_ref = "dr2a:ba90ab2f75d5"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T23:38:44Z

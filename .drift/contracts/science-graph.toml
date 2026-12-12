@@ -1,0 +1,127 @@
+drift = "0.3"
+id = "science-graph"
+intent = "Verify CsrGraph construction (including 0-edge graphs and fresh graph_id per rebuild), cross-graph NodeId rejection, Dijkstra/Bellman-Ford (source-reachable vs disconnected negative cycle)/DAG-DP/BFS shortest paths, Kahn topological sort, connected/weak/Tarjan SCC components, Hopcroft-Karp undirected bipartite matching (rejecting directed and odd-cycle graphs), FrontierPushOutcome bounded capacity and BFS overflow atomicity, Topology identity snapshot, cooperative cancellation/deadline, and fail-closed policies."
+
+[use]
+profile = "science-api@1"
+
+[scope]
+surface = "science.graph"
+writes = ["dst"]
+reads = ["dst"]
+indirect = "none"
+
+[bind]
+code = [
+  "graph/graph.v", "graph/frontier.v", "graph/paths.v", "graph/structure.v", "graph/matching.v",
+  "graph/graph_test.v", "graph/graph_laws_test.v",
+]
+
+[cases.builder-policies-and-edgeless-graph]
+at = ["unit"]
+writes = []
+when.operation = "builder_policies_and_edgeless"
+when.int_arg = 3
+then.ok = true
+then.error_code = ""
+then.items = [0.0, 3.0, 2.0]
+then.text_output = "dup=232006|loop=232007|neg=232008"
+
+[cases.node-id-fresh-gid-on-rebuild-and-cross-graph-rejected]
+at = ["unit"]
+writes = []
+when.operation = "cross_graph_and_rebuild_node"
+then.ok = false
+then.error_code = "232004"
+then.category = "conflict"
+then.text_output = "distinct_gid=true|rebuilt_err=232004"
+
+[cases.dijkstra-shortest-path-and-negative-weight-reject]
+at = ["unit"]
+writes = []
+when.operation = "dijkstra_valid_and_neg"
+then.ok = true
+then.error_code = ""
+then.float_output = 4.0
+then.items = [0.0, 1.0, 3.0]
+then.text_output = "neg_err=232008"
+
+[cases.bellman-ford-disconnected-vs-source-reachable-negative-cycle]
+at = ["unit"]
+writes = []
+when.operation = "bellman_ford_neg_reachability"
+then.ok = true
+then.error_code = ""
+then.float_output = 1.0
+then.text_output = "disconn_ok=true|reach_cyc=232009"
+
+[cases.dag-topological-sort-and-dag-shortest-path]
+at = ["unit"]
+writes = []
+when.operation = "dag_topo_and_dp"
+then.ok = true
+then.error_code = ""
+then.float_output = 3.0
+then.items = [0.0, 1.0, 2.0, 3.0]
+then.text_output = "cyc_err=232010"
+
+[cases.components-undirected-weak-and-tarjan-scc]
+at = ["unit"]
+writes = []
+when.operation = "components_all"
+then.ok = true
+then.error_code = ""
+then.items = [2.0, 1.0, 3.0]
+
+[cases.bipartite-matching-hopcroft-karp-undirected-and-odd-cycle-reject]
+at = ["unit"]
+writes = []
+when.operation = "bipartite_matching"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.text_output = "odd_cycle=232012|directed=232020"
+
+[cases.bounded-frontier-push-outcome-and-bfs-overflow-atomic]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "frontier_outcome_and_bfs_overflow"
+when.int_limit = 2
+when.samples = [-9.0, -9.0, -9.0, -9.0]
+then.ok = true
+then.error_code = ""
+then.items = [-9.0, -9.0, -9.0, -9.0]
+then.text_output = "enq=enqueued|dup=already_present|full=full|push_err=232014|bfs_err=232014|oob=232003"
+
+[cases.topology-snapshot-graph-id-version-and-connectivity]
+at = ["unit"]
+writes = []
+when.operation = "topology_snapshot"
+then.ok = true
+then.error_code = ""
+then.items = [4.0, 2.0, 2.0]
+then.text_output = "gid_eq=true|ver_eq=true|dag=true"
+
+[cases.cooperative-context-cancellation-and-deadline]
+at = ["unit"]
+writes = []
+when.operation = "graph_canceled_and_deadline"
+then.ok = false
+then.error_code = "232016"
+then.category = "canceled"
+then.text_output = "cancel=232016|deadline=232017"
+
+[cases.unset-policy-zero-value-and-unreachable-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "graph_zero_and_unset"
+then.ok = false
+then.error_code = "232001"
+then.category = "invalid_input"
+then.text_output = "bcfg=232001|pcfg=232001|uninit=232002|unreach=232013|dir=232011"
+
+[approval]
+behavior_ref = "dr2b:42c623e7b28a"
+assurance_ref = "dr2a:c1363a35f163"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T23:38:44Z

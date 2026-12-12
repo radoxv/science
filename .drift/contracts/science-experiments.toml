@@ -1,0 +1,125 @@
+drift = "0.3"
+id = "science-experiments"
+intent = "Verify normative SHA-256 spec_digest golden vectors (parameter order invariance and string-boundary collision resistance), golden SplitMix64 Seed.derive values, replicate Welford uncertainty (single-sample none and mixed-success continue_and_record discarding failed outputs), content-addressed Artifact golden SHA-256 and ArtifactView.to_inspect_ref_into, canonical tuple-index ParameterSweep ordering, wall-clock-invariant repro_digest, bounded-label observe.meters counts and shared handles, cooperative cancellation/deadline, and exact validator error codes."
+
+[use]
+profile = "science-api@1"
+
+[scope]
+surface = "science.experiments"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = [
+  "experiments/experiments.v", "experiments/seed.v", "experiments/artifact.v",
+  "experiments/sweep.v", "experiments/runner.v", "experiments/experiments_test.v",
+  "experiments/experiments_laws_test.v",
+]
+
+[cases.spec-digest-golden-canonical-and-boundary-distinct]
+at = ["unit"]
+writes = []
+when.operation = "spec_digest_golden"
+then.ok = true
+then.error_code = ""
+then.text_output = "base=0551255da2db00df6f8bb1c98d2028c064d4ffe72ea0bca338016a22397c27f9|perm_eq=true|shift=6402b0a2341018fa8bb850aca7e34b32c4ba552b0f9dcaeea1126215791087d6"
+
+[cases.seed-prng-versioned-and-golden-derive]
+at = ["unit"]
+writes = []
+when.operation = "seed_reproducible_golden"
+when.int_input = 42
+when.int_arg = 1
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.text_output = "pcg32_v1|xoshiro256ss_v1|derived=54f9f1596b54c371:6958bb182cb2c534"
+
+[cases.run-replicates-welford-and-single-sample-none]
+at = ["unit"]
+writes = []
+when.operation = "run_replicates_stats"
+when.samples = [1.0, 2.0, 3.0]
+then.ok = true
+then.error_code = ""
+then.items = [2.0, 1.0, 1.0, 3.0]
+then.text_output = "n1_sd=none|n3_kind=standard_error_mean"
+
+[cases.run-mixed-success-replicates-discard-failed-output]
+at = ["unit"]
+writes = []
+when.operation = "run_mixed_replicate_failure"
+when.samples = [1.0, 2.0, 3.0]
+then.ok = true
+then.error_code = ""
+then.items = [4.0, 3.0, 1.0, 2.0, 1.0, 3.0]
+then.text_output = "status=failed|stop_att=1|stop_fail=1"
+
+[cases.artifact-golden-sha256-and-inspect-ref]
+at = ["unit"]
+writes = []
+when.operation = "artifact_digest_and_ref"
+when.text_arg = "hello"
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.text_output = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+[cases.sweep-lexicographic-and-shuffled-tuple-order]
+at = ["unit"]
+writes = []
+when.operation = "sweep_ordering_tuples"
+then.ok = true
+then.error_code = ""
+then.items = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+then.text_output = "perm_same_metrics=true|diff_order=true"
+
+[cases.sweep-stop-vs-continue-failure-policies]
+at = ["unit"]
+writes = []
+when.operation = "sweep_failure_policies"
+then.ok = true
+then.error_code = ""
+then.items = [2.0, 1.0, 1.0, 4.0, 3.0, 1.0]
+
+[cases.lineage-repro-digest-wall-clock-invariant]
+at = ["unit"]
+writes = []
+when.operation = "lineage_wall_invariance"
+then.ok = true
+then.error_code = ""
+then.text_output = "repro_eq=true|record_diff=true"
+
+[cases.observe-meters-counts-and-shared-handles]
+at = ["unit"]
+writes = []
+when.operation = "observe_meters_run"
+then.ok = true
+then.error_code = ""
+then.items = [3.0, 1.0, 3.0, 2.0]
+then.text_output = "shared_handles_ok=true"
+
+[cases.cooperative-context-cancellation-and-deadline]
+at = ["unit"]
+writes = []
+when.operation = "sweep_canceled_and_deadline"
+then.ok = true
+then.error_code = ""
+then.text_output = "cancel=canceled|deadline=deadline_exceeded"
+
+[cases.unset-policy-limits-nonfinite-param-and-zero-value-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "experiments_zero_and_unset"
+then.ok = false
+then.error_code = "232501"
+then.category = "invalid_input"
+then.text_output = "spec=232501|seed=232504|sweep_zero=232501|sweep_unset=232508|lex_seed=232508|lim=232509|nan_param=232511|uninit=232502"
+
+[approval]
+behavior_ref = "dr2b:181843cddb68"
+assurance_ref = "dr2a:64e8a718b7bf"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T23:38:44Z

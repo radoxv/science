@@ -1,0 +1,137 @@
+drift = "0.3"
+id = "science-sparse"
+intent = "Verify SparseBuilder duplicate-before-drop normalization, 0-nnz CSR/CSC/COO round-trips and transpose, SpMV alpha/beta and beta==0 overwrite without reading stale NaN, strict alias and NaN error atomicity, Jacobi/SSOR(omega=0.5)/ILU(0) preconditioners and singular-pivot rejection (including pivot_tol==0), structural validation, capacity limits, and fail-closed zero-value/unset handling."
+
+[use]
+profile = "science-api@1"
+
+[scope]
+surface = "science.sparse"
+writes = ["dst"]
+reads = ["dst"]
+indirect = "none"
+
+[bind]
+code = [
+  "sparse/sparse.v", "sparse/builder.v", "sparse/csr.v", "sparse/csc.v", "sparse/precond.v",
+  "sparse/sparse_test.v", "sparse/sparse_laws_test.v",
+]
+
+[cases.builder-duplicate-then-zero-drop-interaction]
+at = ["unit"]
+writes = []
+when.operation = "builder_dup_then_drop"
+when.float_tol = 0.01
+when.samples = [2.0, -2.0, 0.006, 0.006]
+then.ok = true
+then.error_code = ""
+then.items = [0.0, 1.0, 0.012, 0.0]
+then.text_output = "reject=230506"
+
+[cases.zero-nnz-and-format-roundtrip-transpose]
+at = ["unit"]
+writes = []
+when.operation = "format_roundtrip_and_zero_nnz"
+when.samples = [1.0, 2.0, 3.0, 4.0]
+then.ok = true
+then.error_code = ""
+then.items = [0.0, 4.0, 1.0, 3.0, 2.0, 4.0]
+then.bool_output = true
+
+[cases.csr-spmv-alpha-beta-matches-dense]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "spmv_alpha_beta"
+when.float_input = 2.0
+when.float_arg = 0.5
+when.samples = [4.0, 1.0, 1.0, 3.0]
+when.samples_b = [1.0, 2.0, 10.0, 20.0]
+then.ok = true
+then.error_code = ""
+then.items = [17.0, 24.0]
+
+[cases.csr-spmv-beta-zero-overwrites-stale-nan]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "spmv_beta_zero_nan_overwrite"
+when.samples = [2.0]
+when.samples_b = [3.0]
+then.ok = true
+then.error_code = ""
+then.items = [6.0, 6.0, 6.0]
+
+[cases.csr-spmv-transpose-matches-dense]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "spmv_transpose"
+when.samples = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+when.samples_b = [1.0, -1.0, 2.0]
+then.ok = true
+then.error_code = ""
+then.items = [8.0, 10.0]
+
+[cases.spmv-overlap-denied-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "spmv_overlap"
+when.samples = [7.0, 8.0]
+then.ok = false
+then.error_code = "230509"
+then.category = "conflict"
+then.items = [7.0, 8.0]
+
+[cases.spmv-nonzero-beta-nan-reject-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "spmv_nan_atomic"
+when.float_arg = 1.0
+when.samples = [9.0, 9.0]
+then.ok = false
+then.error_code = "230507"
+then.category = "invalid_input"
+then.items = [9.0, 9.0]
+
+[cases.preconditioner-jacobi-ssor-omega-half-and-ilu0]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "preconditioners_valid"
+when.float_input = 0.5
+when.samples = [4.0, 8.0]
+then.ok = true
+then.error_code = ""
+then.items = [2.0, 1.5, 2.0]
+
+[cases.preconditioner-singular-pivot-zero-and-tol-boundary]
+at = ["unit"]
+writes = []
+when.operation = "preconditioner_singular"
+when.float_tol = 1e-9
+then.ok = false
+then.error_code = "230510"
+then.category = "invalid_input"
+then.text_output = "missing=230510|zero_tol0=230510|eq_tol=230510"
+
+[cases.csr-invalid-structure-rejected]
+at = ["unit"]
+writes = []
+when.operation = "csr_invalid_structure"
+then.ok = false
+then.error_code = "230505"
+then.category = "invalid_input"
+then.text_output = "non_mono=230505|unsorted=230505|oob=230504"
+
+[cases.unset-policy-zero-value-and-limit-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "sparse_zero_and_limits"
+when.int_limit = 2
+then.ok = false
+then.error_code = "230503"
+then.category = "invalid_input"
+then.text_output = "bcfg_zero=230503|bcfg_unset=230501|scfg=230501|pcfg=230501|uninit=230502|limit=230511"
+
+[approval]
+behavior_ref = "dr2b:596065c56bc3"
+assurance_ref = "dr2a:ee9412655b09"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T23:38:44Z

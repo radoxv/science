@@ -1,0 +1,146 @@
+drift = "0.3"
+id = "science-solvers"
+intent = "Verify iterative sparse linear solvers (CG exact solution, non-SPD and max-iterations rollback of dst, BiCGSTAB, restarted preconditioned GMRES), ODE integrators (RK4 clipped final step and 4th-order decay, adaptive RK45 harmonic error control, stiff implicit Backward Euler amplification factor via linalg.lu), 1D Poisson BVP non-zero boundary and overflow, Augmented Lagrangian KKT optimization via linalg.optimize, cooperative cancellation/deadline, and fail-closed policies."
+
+[use]
+profile = "science-api@1"
+
+[scope]
+surface = "science.solvers"
+writes = ["dst"]
+reads = ["dst"]
+indirect = "none"
+
+[bind]
+code = [
+  "solvers/solvers.v", "solvers/linear.v", "solvers/ode.v", "solvers/bvp.v",
+  "solvers/constrained.v", "sparse/sparse.v", "sparse/builder.v", "sparse/csr.v",
+  "sparse/precond.v", "solvers/solvers_test.v", "solvers/solvers_laws_test.v",
+]
+
+[cases.cg-spd-converges-with-exact-solution]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "cg_spd"
+when.samples = [4.0, 1.0, 1.0, 3.0]
+when.samples_b = [6.0, 7.0]
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.text_output = "converged"
+then.items = [1.0, 2.0]
+then.bool_output = true
+
+[cases.cg-not-spd-and-max-iters-from-dst-rollback]
+at = ["unit"]
+writes = []
+when.operation = "cg_non_spd_and_rollback"
+when.samples = [5.0, -7.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "indef=not_spd|cap=max_iterations"
+then.items = [5.0, -7.0, 5.0, -7.0]
+
+[cases.bicgstab-nonsymmetric-converges-exact]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "bicgstab_nonsym"
+when.samples = [3.0, 1.0, 0.0, 2.0]
+when.samples_b = [5.0, 4.0]
+when.float_tol = 1e-11
+then.ok = true
+then.error_code = ""
+then.text_output = "converged"
+then.items = [1.0, 2.0]
+
+[cases.gmres-restarted-preconditioned-converges-exact]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "gmres_precond"
+when.int_arg = 2
+when.samples = [4.0, -1.0, 0.0, -1.0, 4.0, -1.0, 0.0, -1.0, 4.0]
+when.samples_b = [3.0, 2.0, 3.0]
+when.float_tol = 1e-11
+then.ok = true
+then.error_code = ""
+then.text_output = "converged"
+then.items = [1.0, 1.0, 1.0]
+
+[cases.rk4-clipped-final-step-and-fourth-order]
+at = ["unit"]
+writes = []
+when.operation = "rk4_clipped_and_order"
+when.float_input = 0.375
+when.float_arg = 0.2
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.items = [1.0, 0.25, 1.0]
+then.bool_output = true
+
+[cases.rk45-adaptive-harmonic-error-control]
+at = ["unit"]
+writes = []
+when.operation = "rk45_adaptive"
+when.float_tol = 1e-8
+then.ok = true
+then.error_code = ""
+then.text_output = "converged"
+then.bool_output = true
+then.int_output = 1
+
+[cases.implicit-euler-stiff-amplification-factor]
+at = ["unit"]
+writes = []
+when.operation = "implicit_stiff"
+when.float_input = 0.05
+when.float_arg = 0.1
+then.ok = true
+then.error_code = ""
+then.text_output = "converged"
+then.int_output = 2
+then.bool_output = true
+
+[cases.poisson-1d-nonzero-boundary-and-overflow]
+at = ["unit"]
+writes = []
+when.operation = "poisson_1d_boundary_and_overflow"
+when.samples = [0.0, 2.0, 2.0, 4.0]
+then.ok = true
+then.error_code = ""
+then.items = [2.0, 3.0, 4.0]
+then.text_output = "ovf=231012"
+
+[cases.constrained-augmented-lagrangian-kkt]
+at = ["unit"]
+writes = []
+when.operation = "constrained_kkt"
+when.samples = [2.0, 2.0, 2.0]
+when.float_tol = 0.00001
+then.ok = true
+then.error_code = ""
+then.text_output = "converged"
+then.items = [1.0, 1.0, 2.0]
+
+[cases.cooperative-cancellation-and-deadline]
+at = ["unit"]
+writes = []
+when.operation = "solver_canceled_and_deadline"
+then.ok = true
+then.error_code = ""
+then.text_output = "linear=canceled|ode=canceled|opt=canceled|deadline=deadline_exceeded"
+
+[cases.unset-policy-invalid-tolerance-overlap-and-zero-value-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "solvers_zero_and_unset"
+then.ok = false
+then.error_code = "231001"
+then.category = "invalid_input"
+then.text_output = "lcfg=231001|icfg=231001|tol=231004|uninit=231002|ovlp=231007|nilcb=231008|nosol=231010|cb=231009|back=231003"
+
+[approval]
+behavior_ref = "dr2b:9df7e599085e"
+assurance_ref = "dr2a:01b81c79cd1b"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T23:38:44Z

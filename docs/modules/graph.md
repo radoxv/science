@@ -1,0 +1,83 @@
+# Module `science.graph`
+
+`import science.graph`
+
+Compressed Sparse Row graphs (`CsrGraph`) with graph-scoped `NodeId` handles,
+explicit directedness and edge-weight policies, `Topology` snapshots, bounded
+working `Frontier` (`collections.queue.Ring` + `collections.bitset.BitSet`),
+shortest-path algorithms (`Path`), DAG topological sorting, connected and
+strongly connected components (iterative Tarjan SCC), and Hopcroft-Karp
+bipartite matching.
+
+## Error Codes (`232000..232499`)
+
+| Constant | Code | Category | Trigger |
+| --- | --- | --- | --- |
+| `err_invalid_policy` | `232001` | `invalid_input` | `.unset` policy enum or non-positive capacity/limits |
+| `err_uninitialized` | `232002` | `invalid_input` | Zero-value or destroyed builder, graph, frontier, path, or result |
+| `err_invalid_node` | `232003` | `invalid_input` | Invalid or out-of-range node index or zero `NodeId{}` |
+| `err_cross_graph_node` | `232004` | `conflict` | `NodeId` belonging to a different `CsrGraph` instance |
+| `err_invalid_edge` | `232005` | `invalid_input` | Out-of-range endpoint in `add_edge` |
+| `err_duplicate_edge` | `232006` | `conflict` | Duplicate edge under `DuplicateEdgePolicy.reject` |
+| `err_self_loop_denied` | `232007` | `invalid_input` | Self-loop `(u, u)` under `SelfLoopPolicy.reject` |
+| `err_negative_weight` | `232008` | `invalid_input` | Negative weight under `.non_negative_only` or `.dijkstra` |
+| `err_negative_cycle` | `232009` | `conflict` | Source-reachable negative-weight cycle detected by Bellman-Ford |
+| `err_cycle_detected` | `232010` | `conflict` | Cycle encountered in `topological_sort` or `.dag_dp` |
+| `err_directed_required` | `232011` | `invalid_input` | Directed-only operation (`topological_sort`, `.dag_dp`, `.strongly_connected`) invoked on an undirected graph |
+| `err_not_bipartite` | `232012` | `conflict` | Odd cycle or self-loop detected during `bipartite_matching` |
+| `err_unreachable` | `232013` | `not_found` | Calling `total_cost()` on an unreachable `Path` |
+| `err_limit_exceeded` | `232014` | `limit_exceeded` | Builder `max_edges`, `Frontier` capacity, or `resources.Budget` exceeded |
+| `err_overflow` | `232015` | `invalid_input` | Checked integer/size overflow |
+| `err_canceled` | `232016` | `canceled` | Cooperative `bctx.Context` canceled |
+| `err_deadline_exceeded` | `232017` | `timeout` | Cooperative `bctx.Context` deadline exceeded |
+| `err_nan_or_inf` | `232018` | `invalid_input` | Non-finite edge weight under `.reject` |
+| `err_allocation_failed` | `232019` | `unavailable` | Backing allocation failed |
+| `err_undirected_required` | `232020` | `invalid_input` | Undirected-only operation (`bipartite_matching`) invoked on a directed graph |
+
+## Public Types and Policies
+
+- **`Directedness`**: `.unset`, `.directed`, `.undirected`.
+- **`DuplicateEdgePolicy`**: `.unset`, `.reject`, `.keep_min_weight`,
+  `.allow_parallel`.
+- **`SelfLoopPolicy`**: `.unset`, `.reject`, `.allow`.
+- **`WeightPolicy`**: `.unset`, `.non_negative_only`, `.allow_negative`.
+- **`ShortestPathAlgorithm`**: `.unset`, `.bfs_unweighted`, `.dijkstra`,
+  `.bellman_ford`, `.dag_dp`.
+- **`ComponentKind`**: `.unset`, `.connected`, `.weakly_connected`,
+  `.strongly_connected`.
+- **`NodeId`**: opaque stack handle carrying `{ graph_id u64, idx int }` with
+  `is_valid() bool`, `index() int`, `graph_id() u64`, `equals(other) bool`.
+- **`Edge`**: `{ src int, dst int, weight f64, label u32 }`.
+- **`Topology`**: immutable value snapshot of graph identity, version,
+  directedness, `node_count`, `edge_count`, `is_dag`, `component_count`,
+  `has_negative_weights`, and `has_self_loops`.
+- **`FrontierPushOutcome`**: `.unset`, `.enqueued`, `.already_present`, `.full`.
+- **`Frontier`**: bounded FIFO working set backed by `collections.queue.Ring[int]`
+  and `collections.bitset.BitSet` for O(1) membership tracking with strictly
+  bounded memory (`new_frontier(max_nodes, capacity) !`, `push`,
+  `try_push(idx) !FrontierPushOutcome`, `pop`, `contains`, `len`, `cap`,
+  `clear`, `destroy`).
+- **`ShortestPathConfig`**: `{ algorithm ShortestPathAlgorithm, max_relaxations resources.Limit }`
+  (`validate() !` rejects `.unset` algorithm or `.unset` limit).
+- **`Path`**: owning shortest-path result (`is_valid()`, `is_reachable()`,
+  `len()`, `node_at(i) !NodeId`, `copy_nodes_into(mut dst) !int`,
+  `total_cost() !f64`, `algorithm()`, `relaxed_edges()`, `destroy()`).
+- **`TopoOrder`**, **`Components`**, **`Matching`** (`partner_of(node) !(NodeId, bool)`,
+  `is_matched(node) !bool`): single-owner result containers with idempotent `destroy()`.
+
+## Operations
+
+- **`GraphBuilder`**: `new_graph_builder(cfg) !`, `new_graph_builder_with_budget(cfg, mut budget) !`,
+  `add_edge(src, dst, weight) !`, `add_labeled_edge(edge) !`, `build() !CsrGraph`
+  (issues a fresh monotonic `graph_id` on every build; supports 0-edge graphs without
+  allocating arc buffers), `destroy()`.
+- **`CsrGraph`**: `node(index) !NodeId`, `node_count()`, `edge_count()`,
+  `out_degree(node) !int`, `copy_neighbors_into(mut dst, node) !int`,
+  `has_edge(src, dst) !bool`, `analyze_topology(ctx) !Topology`,
+  `bfs_distances_into(ctx, source, mut frontier, mut dst) !int`,
+  `shortest_path(ctx, source, target, cfg) !Path` (Bellman-Ford rejects only
+  source-reachable negative cycles),
+  `topological_sort(ctx) !TopoOrder`,
+  `components(ctx, kind) !Components`,
+  `bipartite_matching(ctx) !Matching` (requires `.undirected`, failing closed
+  with `err_undirected_required` on directed graphs), `destroy()`.
