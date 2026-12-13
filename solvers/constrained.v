@@ -40,12 +40,67 @@ mut:
 // empty `relations` fails closed with `err_invalid_problem` — use `linalg.optimize` directly
 // for box-only problems).
 pub fn new_constrained_problem(lower []f64, upper []f64, relations []ConstraintRelation, eval_fn ConstrainedEvalFn, user_data voidptr) !ConstrainedProblem {
-	_ = lower
-	_ = upper
-	_ = relations
-	_ = eval_fn
-	_ = user_data
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if eval_fn == unsafe { nil } {
+		return errors.new_literal(err_nil_callback, .invalid_input, 'constrained eval_fn cannot be nil')
+	}
+	if lower.len == 0 || relations.len == 0 {
+		return errors.new_literal(err_invalid_problem, .invalid_input, 'constrained problem requires positive variables and constraints')
+	}
+	if lower.len != upper.len {
+		return errors.new_literal(err_shape_mismatch, .invalid_input, 'lower and upper bounds length mismatch')
+	}
+	for i := 0; i < lower.len; i++ {
+		li := lower[i]
+		ui := upper[i]
+		if math.is_nan(li) || math.is_nan(ui) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'box bounds cannot be NaN')
+		}
+		if li == math.inf(1) || ui == math.inf(-1) || li > ui {
+			return errors.new_literal(err_invalid_problem, .invalid_input, 'invalid box bounds')
+		}
+	}
+	for rel in relations {
+		if rel == .unset {
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'unset constraint relation')
+		}
+	}
+	mut lowers := alloc_buf[f64](lower.len)!
+	mut ok := false
+	defer {
+		if !ok {
+			lowers.destroy()
+		}
+	}
+	mut uppers := alloc_buf[f64](upper.len)!
+	defer {
+		if !ok {
+			uppers.destroy()
+		}
+	}
+	mut rels := alloc_buf[ConstraintRelation](relations.len)!
+	defer {
+		if !ok {
+			rels.destroy()
+		}
+	}
+	for i := 0; i < lower.len; i++ {
+		lowers.set(i, lower[i]) or { return map_alloc_error(err) }
+		uppers.set(i, upper[i]) or { return map_alloc_error(err) }
+	}
+	for i := 0; i < relations.len; i++ {
+		rels.set(i, relations[i]) or { return map_alloc_error(err) }
+	}
+	ok = true
+	return ConstrainedProblem{
+		n_vars:      lower.len
+		n_cons:      relations.len
+		lowers:      lowers
+		uppers:      uppers
+		relations:   rels
+		eval_fn:     eval_fn
+		user_data:   user_data
+		initialized: true
+	}
 }
 
 // is_valid reports whether p holds a live initialized ConstrainedProblem.
@@ -110,6 +165,10 @@ pub fn (c ConstrainedConfig) validate() ! {
 // (`initial_penalty = 10.0`, `penalty_scale = 5.0`, `max_penalty = 1e8`,
 // `inner_method = .gradient_descent`, `inner_max_iters = 400`,
 // `inner_max_evals = 2000`, `inner_grad_tol = 1e-9`, `nan_policy = .reject`).
+// Inner subproblems use `step_tol = 1e-12`, `armijo_c1 = 1e-4`,
+// `backtrack_ratio = 0.5`, `initial_step = 1.0`,
+// `approx_grad_tol = max(inner_grad_tol, 1e-2)`, `history_size = 10` (for `.lbfgs`),
+// and outer KKT tolerance `max(inner_grad_tol * 1000.0, constraint_tol.abs_tol)`.
 pub fn strict_constrained_config(max_outer_iters int, tol Tolerance) !ConstrainedConfig {
 	cfg := ConstrainedConfig{
 		max_outer_iters: max_outer_iters
@@ -162,26 +221,36 @@ pub fn (s &ConstrainedSolution) objective() ?f64 {
 
 // copy_primal_into copies the primal vector into dst when `report().has_solution()`.
 pub fn (s &ConstrainedSolution) copy_primal_into(mut dst []f64) !int {
-	_ = dst
 	if !s.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized constrained solution')
 	}
 	if !s.rep.has_solution() || !s.has_bufs {
 		return errors.new_literal(err_no_solution, .invalid_input, 'constrained solve did not converge')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if dst.len != s.n_vars {
+		return errors.new_literal(err_shape_mismatch, .invalid_input, 'primal destination length mismatch')
+	}
+	for i := 0; i < s.n_vars; i++ {
+		dst[i] = s.x_buf.at(i) or { return map_alloc_error(err) }
+	}
+	return s.n_vars
 }
 
 // copy_multipliers_into copies the Lagrange multipliers into dst when `report().has_solution()`.
 pub fn (s &ConstrainedSolution) copy_multipliers_into(mut dst []f64) !int {
-	_ = dst
 	if !s.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized constrained solution')
 	}
 	if !s.rep.has_solution() || !s.has_bufs {
 		return errors.new_literal(err_no_solution, .invalid_input, 'constrained solve did not converge')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if dst.len != s.n_cons {
+		return errors.new_literal(err_shape_mismatch, .invalid_input, 'multipliers destination length mismatch')
+	}
+	for i := 0; i < s.n_cons; i++ {
+		dst[i] = s.lambda_buf.at(i) or { return map_alloc_error(err) }
+	}
+	return s.n_cons
 }
 
 // destroy releases all buffers owned by s idempotently.
@@ -193,12 +262,422 @@ pub fn (mut s ConstrainedSolution) destroy() {
 	s = ConstrainedSolution{}
 }
 
+struct AugLagState {
+	n_vars     int
+	n_cons     int
+	eval_fn    ConstrainedEvalFn = unsafe { nil }
+	user_data  voidptr
+	rels       []ConstraintRelation
+	nan_policy kernels.NanPolicy
+mut:
+	lambda    []f64
+	rho       f64
+	grad_f    []f64
+	c_vals    []f64
+	c_jac     []f64
+	evals     int
+	cb_failed bool
+}
+
+fn aug_lag_eval_fn(x []f64, mut grad []f64, user_data voidptr) !f64 {
+	mut st := unsafe { &AugLagState(user_data) }
+	n := st.n_vars
+	m := st.n_cons
+	f := st.eval_fn(x, mut st.grad_f, mut st.c_vals, mut st.c_jac, st.user_data) or {
+		st.cb_failed = true
+		return err
+	}
+	st.evals++
+	if st.nan_policy == .reject {
+		if !math.is_finite(f) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite objective')
+		}
+		validate_finite_slice(st.grad_f, .reject)!
+		validate_finite_slice(st.c_vals, .reject)!
+		validate_finite_slice(st.c_jac, .reject)!
+	}
+	for j := 0; j < n; j++ {
+		grad[j] = st.grad_f[j]
+	}
+	mut aug := f
+	rho := st.rho
+	for i := 0; i < m; i++ {
+		ci := st.c_vals[i]
+		li := st.lambda[i]
+		mut mult := 0.0
+		if st.rels[i] == .eq {
+			aug += li * ci + 0.5 * rho * ci * ci
+			mult = li + rho * ci
+		} else {
+			t := li + rho * ci
+			if t > 0.0 {
+				aug += 0.5 * (t * t - li * li) / rho
+				mult = t
+			} else {
+				aug += -0.5 * (li * li) / rho
+				mult = 0.0
+			}
+		}
+		row_off := i * n
+		for j := 0; j < n; j++ {
+			grad[j] += mult * st.c_jac[row_off + j]
+		}
+	}
+	return aug
+}
+
+fn kkt_proj_grad_norm(n int, x []f64, lowers []f64, uppers []f64, g []f64) f64 {
+	mut max_v := 0.0
+	for i := 0; i < n; i++ {
+		li := lowers[i]
+		ui := uppers[i]
+		gi := g[i]
+		mut viol := 0.0
+		if li == ui {
+			viol = 0.0
+		} else if x[i] <= li {
+			viol = if gi < 0.0 { -gi } else { 0.0 }
+		} else if x[i] >= ui {
+			viol = if gi > 0.0 { gi } else { 0.0 }
+		} else {
+			viol = math.abs(gi)
+		}
+		if viol > max_v {
+			max_v = viol
+		}
+	}
+	return max_v
+}
+
 // solve_constrained solves `problem` starting from `x0` via Augmented Lagrangian
 // delegating box-constrained subproblems to `linalg.optimize`, checking `ctx`.
 pub fn solve_constrained(ctx &bctx.Context, problem &ConstrainedProblem, x0 []f64, cfg ConstrainedConfig) !ConstrainedSolution {
-	_ = ctx
-	_ = problem
-	_ = x0
 	cfg.validate()!
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if !problem.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized constrained problem')
+	}
+	n := problem.n_vars
+	m := problem.n_cons
+	if x0.len != n {
+		return errors.new_literal(err_shape_mismatch, .invalid_input, 'x0 length mismatch')
+	}
+	validate_finite_slice(x0, cfg.nan_policy)!
+
+	c_jac_len_u64 := memory.checked_mul_u64(u64(m), u64(n)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'constrained jacobian size overflow')
+	}
+	if c_jac_len_u64 > u64(max_int) {
+		return errors.new_literal(err_overflow, .invalid_input, 'constrained jacobian size overflow')
+	}
+
+	mut lowers := []f64{len: n, init: 0.0}
+	mut uppers := []f64{len: n, init: 0.0}
+	mut rels := []ConstraintRelation{len: m, init: .unset}
+	mut x := []f64{len: n, init: 0.0}
+	mut lambda := []f64{len: m, init: 0.0}
+	mut grad_f := []f64{len: n, init: 0.0}
+	mut grad_l := []f64{len: n, init: 0.0}
+	mut c_vals := []f64{len: m, init: 0.0}
+	mut c_jac := []f64{len: int(c_jac_len_u64), init: 0.0}
+	defer {
+		unsafe {
+			lowers.free()
+			uppers.free()
+			rels.free()
+			x.free()
+			lambda.free()
+			grad_f.free()
+			grad_l.free()
+			c_vals.free()
+			c_jac.free()
+		}
+	}
+	for i := 0; i < n; i++ {
+		lowers[i] = problem.lowers.at(i) or { return map_alloc_error(err) }
+		uppers[i] = problem.uppers.at(i) or { return map_alloc_error(err) }
+		if (!math.is_inf(lowers[i], -1) && x0[i] < lowers[i])
+			|| (!math.is_inf(uppers[i], 1) && x0[i] > uppers[i]) {
+			return errors.new_literal(err_invalid_problem, .invalid_input, 'initial point x0 violates box bounds')
+		}
+		x[i] = x0[i]
+	}
+	for i := 0; i < m; i++ {
+		rels[i] = problem.relations.at(i) or { return map_alloc_error(err) }
+	}
+	ctx_st0 := check_ctx_status(ctx)!
+	if ctx_st0 != .unset {
+		return ConstrainedSolution{
+			rep:         SolveReport{
+				status: ctx_st0
+			}
+			n_vars:      n
+			n_cons:      m
+			initialized: true
+		}
+	}
+
+	mut state := AugLagState{
+		n_vars:     n
+		n_cons:     m
+		eval_fn:    problem.eval_fn
+		user_data:  problem.user_data
+		rels:       rels
+		nan_policy: cfg.nan_policy
+		lambda:     lambda
+		rho:        cfg.initial_penalty
+		grad_f:     grad_f
+		c_vals:     c_vals
+		c_jac:      c_jac
+		evals:      0
+	}
+	mut box_obj := optimize.new_box_objective(lowers, uppers, aug_lag_eval_fn, &state) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_problem, .invalid_input, 'failed to construct box objective')
+	}
+	defer {
+		box_obj.destroy()
+	}
+
+	inner_cfg := optimize.ContinuousConfig{
+		method:          cfg.inner_method
+		max_iterations:  cfg.inner_max_iters
+		max_evals:       cfg.inner_max_evals
+		grad_tol:        cfg.inner_grad_tol
+		approx_grad_tol: math.max(cfg.inner_grad_tol, 1e-2)
+		step_tol:        1e-12
+		armijo_c1:       1e-4
+		backtrack_ratio: 0.5
+		initial_step:    1.0
+		history_size:    if cfg.inner_method == .lbfgs { 10 } else { 0 }
+	}
+
+	mut last_viol := 0.0
+	mut total_inner_iters := 0
+	for outer := 1; outer <= cfg.max_outer_iters; outer++ {
+		st := check_ctx_status(ctx)!
+		if st != .unset {
+			return ConstrainedSolution{
+				rep:         SolveReport{
+					status:                   st
+					iterations:               outer - 1
+					evaluations:              state.evals
+					max_constraint_violation: last_viol
+				}
+				n_vars:      n
+				n_cons:      m
+				initialized: true
+			}
+		}
+		mut inner_sol := optimize.minimize(ctx, &box_obj, x, inner_cfg) or {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == optimize.err_callback_failed {
+				return errors.new_literal(err_callback_failed, .unavailable, 'constrained eval callback failed')
+			}
+			if code == optimize.err_nan_or_inf {
+				return ConstrainedSolution{
+					rep:         SolveReport{
+						status:                   .non_finite
+						iterations:               outer
+						evaluations:              state.evals
+						max_constraint_violation: last_viol
+					}
+					n_vars:      n
+					n_cons:      m
+					initialized: true
+				}
+			}
+			return errors.new_literal(err_invalid_problem, .invalid_input, 'inner optimization failed')
+		}
+		total_inner_iters += inner_sol.iterations()
+		inner_st := inner_sol.status()
+		if inner_st == .canceled || inner_st == .time_limit {
+			inner_sol.destroy()
+			return ConstrainedSolution{
+				rep:         SolveReport{
+					status:                   if inner_st == .canceled {
+						SolveStatus.canceled
+					} else {
+						SolveStatus.deadline_exceeded
+					}
+					iterations:               outer
+					evaluations:              state.evals
+					max_constraint_violation: last_viol
+				}
+				n_vars:      n
+				n_cons:      m
+				initialized: true
+			}
+		}
+		if inner_st == .numerical_failure {
+			inner_sol.destroy()
+			if state.cb_failed {
+				return errors.new_literal(err_callback_failed, .unavailable, 'constrained eval callback failed')
+			}
+			return ConstrainedSolution{
+				rep:         SolveReport{
+					status:                   .non_finite
+					iterations:               outer
+					evaluations:              state.evals
+					max_constraint_violation: last_viol
+				}
+				n_vars:      n
+				n_cons:      m
+				initialized: true
+			}
+		}
+		if inner_sol.has_primal() {
+			inner_sol.copy_values_into(mut x) or {
+				errors.destroy_error(err)
+				inner_sol.destroy()
+				return errors.new_literal(err_invalid_problem, .invalid_input, 'failed to copy inner primal')
+			}
+		}
+		inner_sol.destroy()
+
+		f_cur := problem.eval_fn(x, mut grad_f, mut c_vals, mut c_jac, problem.user_data) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_callback_failed, .unavailable, 'constrained eval callback failed')
+		}
+		state.evals++
+		mut outer_finite := math.is_finite(f_cur)
+		if outer_finite {
+			for v in grad_f {
+				if !math.is_finite(v) {
+					outer_finite = false
+					break
+				}
+			}
+		}
+		if outer_finite {
+			for v in c_vals {
+				if !math.is_finite(v) {
+					outer_finite = false
+					break
+				}
+			}
+		}
+		if outer_finite {
+			for v in c_jac {
+				if !math.is_finite(v) {
+					outer_finite = false
+					break
+				}
+			}
+		}
+		if !outer_finite {
+			return ConstrainedSolution{
+				rep:         SolveReport{
+					status:      .non_finite
+					iterations:  outer
+					evaluations: state.evals
+				}
+				n_vars:      n
+				n_cons:      m
+				initialized: true
+			}
+		}
+		mut max_viol := 0.0
+		for i := 0; i < m; i++ {
+			ci := c_vals[i]
+			if rels[i] == .eq {
+				state.lambda[i] = state.lambda[i] + state.rho * ci
+				v := math.abs(ci)
+				if v > max_viol {
+					max_viol = v
+				}
+			} else {
+				state.lambda[i] = math.max(0.0, state.lambda[i] + state.rho * ci)
+				v := math.max(0.0, ci)
+				if v > max_viol {
+					max_viol = v
+				}
+			}
+			if !math.is_finite(state.lambda[i]) {
+				return ConstrainedSolution{
+					rep:         SolveReport{
+						status:      .non_finite
+						iterations:  outer
+						evaluations: state.evals
+					}
+					n_vars:      n
+					n_cons:      m
+					initialized: true
+				}
+			}
+		}
+		last_viol = max_viol
+		for j := 0; j < n; j++ {
+			mut gl := grad_f[j]
+			for i := 0; i < m; i++ {
+				gl += state.lambda[i] * c_jac[i * n + j]
+			}
+			grad_l[j] = gl
+		}
+		kkt_norm := kkt_proj_grad_norm(n, x, lowers, uppers, grad_l)
+		if !math.is_finite(max_viol) || !math.is_finite(kkt_norm) {
+			return ConstrainedSolution{
+				rep:         SolveReport{
+					status:      .non_finite
+					iterations:  outer
+					evaluations: state.evals
+				}
+				n_vars:      n
+				n_cons:      m
+				initialized: true
+			}
+		}
+		kkt_tol := math.max(cfg.inner_grad_tol * 1000.0, cfg.constraint_tol.abs_tol)
+		if cfg.constraint_tol.is_satisfied(max_viol, 1.0) && kkt_norm <= kkt_tol {
+			mut x_buf := alloc_buf[f64](n)!
+			mut ok := false
+			defer {
+				if !ok {
+					x_buf.destroy()
+				}
+			}
+			mut lambda_buf := alloc_buf[f64](m)!
+			defer {
+				if !ok {
+					lambda_buf.destroy()
+				}
+			}
+			for i := 0; i < n; i++ {
+				x_buf.set(i, x[i]) or { return map_alloc_error(err) }
+			}
+			for i := 0; i < m; i++ {
+				lambda_buf.set(i, state.lambda[i]) or { return map_alloc_error(err) }
+			}
+			ok = true
+			return ConstrainedSolution{
+				rep:         SolveReport{
+					status:                   .converged
+					iterations:               outer
+					evaluations:              state.evals
+					residual_l2:              kkt_norm
+					max_constraint_violation: max_viol
+				}
+				n_vars:      n
+				n_cons:      m
+				obj_val:     f_cur
+				x_buf:       x_buf
+				lambda_buf:  lambda_buf
+				has_bufs:    true
+				initialized: true
+			}
+		}
+		state.rho = math.min(cfg.max_penalty, state.rho * cfg.penalty_scale)
+	}
+	return ConstrainedSolution{
+		rep:         SolveReport{
+			status:                   .max_iterations
+			iterations:               cfg.max_outer_iters
+			evaluations:              state.evals
+			max_constraint_violation: last_viol
+		}
+		n_vars:      n
+		n_cons:      m
+		initialized: true
+	}
 }

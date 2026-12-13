@@ -139,7 +139,7 @@ fn run() ! {
 	}
 	assert rep.status() == .succeeded
 	assert rep.succeeded_trials() == 2
-	println('experiments example: executed=${rep.executed_trials()} succeeded=${rep.succeeded_trials()}')
+	println('science experiments example: ok')
 }
 
 fn main() {

@@ -86,7 +86,11 @@ constrained nonlinear optimization (`ConstrainedProblem`) built directly over
     Jacobian and dense `linalg.lu` factorization.
 - **`OdeSolution`**: owns `report()`, final state `copy_final_state_into(mut dst) !int`,
   and recorded trajectory (`point_count()`, `time_at(i) !f64`,
-  `copy_state_at_into(mut dst, i) !int`), idempotent `destroy()`.
+  `copy_state_at_into(mut dst, i) !int`), idempotent `destroy()`. When
+  `record_trajectory` is true and accepted points exceed `max_saved_points`, the
+  final slot (`max_saved_points - 1`) always retains the latest accepted `(t, y)`
+  state (endpoint preserved, intermediate points past `max_saved_points - 1`
+  overwritten).
 
 ## 1D Dirichlet Poisson BVP
 
@@ -110,3 +114,12 @@ constrained nonlinear optimization (`ConstrainedProblem`) built directly over
   an outer Augmented Lagrangian multiplier/penalty loop delegating each
   box-constrained inner subproblem to `linalg.optimize.Solver` (`new_box_objective`,
   L-BFGS / projected gradient) with cooperative `bctx.Context` cancellation.
+  Inner subproblems use `step_tol = 1e-12`, `armijo_c1 = 1e-4`,
+  `backtrack_ratio = 0.5`, `initial_step = 1.0`,
+  `approx_grad_tol = max(inner_grad_tol, 1e-2)`, `history_size = 10` (for `.lbfgs`,
+  `0` otherwise), and outer KKT tolerance
+  `max(inner_grad_tol * 1000.0, constraint_tol.abs_tol)`.
+  `strict_constrained_config(max_outer_iters, tol)` sets `initial_penalty = 10.0`,
+  `penalty_scale = 5.0`, `max_penalty = 1e8`, `inner_method = .gradient_descent`,
+  `inner_max_iters = 400`, `inner_max_evals = 2000`, `inner_grad_tol = 1e-9`,
+  `nan_policy = .reject`.

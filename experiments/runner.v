@@ -5,6 +5,8 @@ import base.context as bctx
 import base.errors
 import inspect
 import kernels
+import kernels.numeric
+import math
 import observe.meters
 
 // RunStatus classifies the outcome of an experiment or trial run explicitly.
@@ -113,25 +115,63 @@ mut:
 
 // record_metric records a named scalar metric (enforcing `max_metrics` and `nan_policy`, error-atomic).
 pub fn (mut o TrialOutput) record_metric(name string, value f64) ! {
-	_ = name
-	_ = value
 	if !o.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized trial output')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if name == '' {
+		return errors.new_literal(err_invalid_param, .invalid_input, 'metric name cannot be empty')
+	}
+	if u64(name.len) > max_u32_bound {
+		return errors.new_literal(err_overflow, .invalid_input, 'metric name length exceeds u32 canonical limit')
+	}
+	if o.nan_pol == .reject && !math.is_finite(value) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite metric value under reject policy')
+	}
+	for m in o.metrics {
+		if m.name == name {
+			return errors.new_literal(err_duplicate_param, .conflict, 'duplicate metric name within replicate')
+		}
+	}
+	if o.metrics.len >= o.max_metrics {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'metric count exceeds max_metrics')
+	}
+	o.metrics << RecordedMetric{
+		name:  name.clone()
+		value: value
+	}
 }
 
 // record_artifact_bytes hashes `payload` via `inspect.sha256_bytes` and records
 // an owned Artifact (enforcing `max_artifacts`, error-atomic).
 pub fn (mut o TrialOutput) record_artifact_bytes(name string, origin string, media_type string, payload []u8) ! {
-	_ = name
-	_ = origin
-	_ = media_type
-	_ = payload
 	if !o.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized trial output')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if o.arts.len >= o.max_artifacts {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'artifact count exceeds max_artifacts')
+	}
+	art := new_artifact_from_bytes(name, origin, media_type, payload)!
+	o.arts << art
+}
+
+fn (mut o TrialOutput) destroy() {
+	unsafe {
+		for i := 0; i < o.metrics.len; i++ {
+			if o.metrics[i].name.len > 0 {
+				o.metrics[i].name.free()
+			}
+		}
+		if o.metrics.cap > 0 {
+			o.metrics.free()
+		}
+		for i := 0; i < o.arts.len; i++ {
+			o.arts[i].destroy()
+		}
+		if o.arts.cap > 0 {
+			o.arts.free()
+		}
+	}
+	o = TrialOutput{}
 }
 
 // TrialFn executes one deterministic replicate of an experiment.
@@ -385,18 +425,76 @@ mut:
 // `science_experiments_duration_ms`). For shared registries or repeated adapters,
 // register handles once and use `new_experiment_meters_from_handles`.
 pub fn new_experiment_meters(reg meters.MeterRegistry) !ExperimentMeters {
-	_ = reg
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if reg.is_closed() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'closed meter registry')
+	}
+	mut snap := reg.snapshot() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized meter registry')
+	}
+	defer {
+		snap.destroy()
+	}
+	for m in snap.metrics {
+		if m.name == 'science_experiments_trials_total'
+			|| m.name == 'science_experiments_failures_total'
+			|| m.name == 'science_experiments_duration_ms' {
+			return errors.new_literal(err_duplicate_param, .conflict, 'experiment meter name already registered')
+		}
+	}
+	mut cloned := reg.clone_handle() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized meter registry')
+	}
+	trials_h := cloned.register_counter('science_experiments_trials_total', '1', 'Total experiment trials executed by status') or {
+		cloned.destroy()
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to register trials_total counter')
+	}
+	failures_h := cloned.register_counter('science_experiments_failures_total', '1', 'Total failed experiment trials by status') or {
+		cloned.destroy()
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to register failures_total counter')
+	}
+	bounds := [1.0, 5.0, 10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0, 10000.0]
+	defer {
+		unsafe { bounds.free() }
+	}
+	dur_h := cloned.register_histogram('science_experiments_duration_ms', 'ms', 'Experiment trial duration in milliseconds',
+		bounds) or {
+		cloned.destroy()
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to register duration_ms histogram')
+	}
+	return ExperimentMeters{
+		reg:            cloned
+		trials_total:   trials_h
+		failures_total: failures_h
+		duration_ms:    dur_h
+		initialized:    true
+	}
 }
 
 // new_experiment_meters_from_handles binds pre-registered `observe.meters` handles
 // without mutating `reg` (safe for shared registries and atomic construction).
 pub fn new_experiment_meters_from_handles(reg meters.MeterRegistry, trials_total meters.CounterHandle, failures_total meters.CounterHandle, duration_ms meters.HistogramHandle) !ExperimentMeters {
-	_ = reg
-	_ = trials_total
-	_ = failures_total
-	_ = duration_ms
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if reg.is_closed() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'closed meter registry')
+	}
+	if !trials_total.is_valid() || !failures_total.is_valid() || !duration_ms.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid meter handle')
+	}
+	mut cloned := reg.clone_handle() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized meter registry')
+	}
+	return ExperimentMeters{
+		reg:            cloned
+		trials_total:   trials_total
+		failures_total: failures_total
+		duration_ms:    duration_ms
+		initialized:    true
+	}
 }
 
 // is_valid reports whether em holds live registered meter handles.
@@ -413,45 +511,622 @@ pub fn (mut em ExperimentMeters) destroy() {
 	em = ExperimentMeters{}
 }
 
+fn status_label_value(st RunStatus) string {
+	return match st {
+		.succeeded { 'succeeded' }
+		.failed { 'failed' }
+		.canceled { 'canceled' }
+		.deadline_exceeded { 'deadline_exceeded' }
+		.unset { 'unset' }
+	}
+}
+
+fn (mut em ExperimentMeters) record_trial(st RunStatus, elapsed_ns u64) ! {
+	if !em.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized experiment meters')
+	}
+	lbls := [meters.Label{
+		key:   'status'
+		value: status_label_value(st)
+	}]
+	defer {
+		unsafe { lbls.free() }
+	}
+	em.reg.counter_inc(em.trials_total, lbls) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to increment trials_total')
+	}
+	if st == .failed {
+		em.reg.counter_inc(em.failures_total, lbls) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to increment failures_total')
+		}
+	}
+	dur_ms := f64(elapsed_ns) / 1_000_000.0
+	em.reg.histogram_observe(em.duration_ms, dur_ms, lbls) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to observe duration_ms')
+	}
+}
+
+struct MetricBucket {
+mut:
+	name   string
+	values []f64
+}
+
+fn find_bucket_idx(buckets []MetricBucket, name string) int {
+	for i := 0; i < buckets.len; i++ {
+		if buckets[i].name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+fn sort_buckets_by_name(mut buckets []MetricBucket) {
+	for i := 1; i < buckets.len; i++ {
+		key := buckets[i]
+		mut j := i - 1
+		for j >= 0 && buckets[j].name > key.name {
+			buckets[j + 1] = buckets[j]
+			j--
+		}
+		buckets[j + 1] = key
+	}
+}
+
+fn compare_artifact_canonical(a &Artifact, b &Artifact) int {
+	if a.art_name < b.art_name {
+		return -1
+	}
+	if a.art_name > b.art_name {
+		return 1
+	}
+	if a.art_origin < b.art_origin {
+		return -1
+	}
+	if a.art_origin > b.art_origin {
+		return 1
+	}
+	if a.art_media < b.art_media {
+		return -1
+	}
+	if a.art_media > b.art_media {
+		return 1
+	}
+	ab := a.art_digest.bytes()
+	bb := b.art_digest.bytes()
+	for i := 0; i < 32; i++ {
+		if ab[i] < bb[i] {
+			return -1
+		}
+		if ab[i] > bb[i] {
+			return 1
+		}
+	}
+	return 0
+}
+
+fn compute_repro_digest(rep RunReport) inspect.Digest {
+	domain := 'science.experiments.repro.v1'
+	mut art_order := []int{cap: rep.arts.len}
+	defer {
+		unsafe { art_order.free() }
+	}
+	for i := 0; i < rep.arts.len; i++ {
+		art_order << i
+	}
+	for i := 1; i < art_order.len; i++ {
+		key_idx := art_order[i]
+		mut j := i - 1
+		for j >= 0 && compare_artifact_canonical(&rep.arts[art_order[j]], &rep.arts[key_idx]) > 0 {
+			art_order[j + 1] = art_order[j]
+			j--
+		}
+		art_order[j + 1] = key_idx
+	}
+
+	mut total_len := domain.len + 1 + 32 + 8 + 1 + 8 + 4 + 4 + 4 + 4 + 4
+	for m in rep.summaries {
+		total_len += 4 + m.name.len + 4 + 1 + 8 * 5
+	}
+	total_len += 4
+	for idx in art_order {
+		a := &rep.arts[idx]
+		total_len += 4 + a.art_name.len + 4 + a.art_origin.len + 4 + a.art_media.len + 8 + 32
+	}
+
+	mut buf := []u8{cap: total_len}
+	defer {
+		unsafe { buf.free() }
+	}
+	append_raw_str(mut buf, domain)
+	buf << u8(0)
+	append_digest_raw(mut buf, rep.spec_dig)
+	append_u64_le(mut buf, rep.tuple_idx)
+	buf << u8(rep.stat)
+	append_i64_le(mut buf, i64(rep.fail_code))
+	append_u32_le(mut buf, u32(rep.fail_cat.int()))
+	append_u32_le(mut buf, u32(rep.rep_attempted))
+	append_u32_le(mut buf, u32(rep.rep_succeeded))
+	append_u32_le(mut buf, u32(rep.rep_failed))
+	append_u32_le(mut buf, u32(rep.summaries.len))
+	for m in rep.summaries {
+		append_lp_str(mut buf, m.name)
+		append_u32_le(mut buf, u32(m.count))
+		buf << u8(m.uncertainty_kind)
+		append_f64_le(mut buf, m.mean)
+		append_f64_le(mut buf, if m.uncertainty_kind == .standard_error_mean && m.count >= 2 {
+			m.stddev_val
+		} else {
+			0.0
+		})
+		append_f64_le(mut buf, if m.uncertainty_kind == .standard_error_mean && m.count >= 2 {
+			m.sem_val
+		} else {
+			0.0
+		})
+		append_f64_le(mut buf, m.min_val)
+		append_f64_le(mut buf, m.max_val)
+	}
+	append_u32_le(mut buf, u32(art_order.len))
+	for idx in art_order {
+		a := &rep.arts[idx]
+		append_lp_str(mut buf, a.art_name)
+		append_lp_str(mut buf, a.art_origin)
+		append_lp_str(mut buf, a.art_media)
+		append_u64_le(mut buf, a.art_bytes)
+		append_digest_raw(mut buf, a.art_digest)
+	}
+	return inspect.sha256_bytes(buf)
+}
+
+fn compute_record_digest(rep RunReport) inspect.Digest {
+	domain := 'science.experiments.record.v1'
+	total_len := domain.len + 1 + 32 + 8 + 4 + 8
+	mut buf := []u8{cap: total_len}
+	defer {
+		unsafe { buf.free() }
+	}
+	append_raw_str(mut buf, domain)
+	buf << u8(0)
+	append_digest_raw(mut buf, rep.repro_dig)
+	append_i64_le(mut buf, rep.started.unix_seconds())
+	append_u32_le(mut buf, u32(rep.started.nanoseconds()))
+	append_u64_le(mut buf, rep.elapsed)
+	return inspect.sha256_bytes(buf)
+}
+
+fn compute_sweep_repro_digest(sr SweepReport) inspect.Digest {
+	domain := 'science.experiments.sweep.v1'
+	total_len := domain.len + 1 + 1 + 4 * 5 + 32 * sr.results.len
+	mut buf := []u8{cap: total_len}
+	defer {
+		unsafe { buf.free() }
+	}
+	append_raw_str(mut buf, domain)
+	buf << u8(0)
+	buf << u8(sr.stat)
+	append_u32_le(mut buf, u32(sr.n_planned))
+	append_u32_le(mut buf, u32(sr.n_executed))
+	append_u32_le(mut buf, u32(sr.n_succeeded))
+	append_u32_le(mut buf, u32(sr.n_failed))
+	append_u32_le(mut buf, u32(sr.results.len))
+	for i := 0; i < sr.results.len; i++ {
+		append_digest_raw(mut buf, sr.results[i].repro_dig)
+	}
+	return inspect.sha256_bytes(buf)
+}
+
+fn run_single_trial(ctx &bctx.Context, spec ExperimentSpec, trial_idx u64, runner TrialFn, user_data voidptr) !RunReport {
+	if ctx == unsafe { nil } || !ctx.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized context')
+	}
+	if !spec.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized experiment spec')
+	}
+	if runner == unsafe { nil } {
+		return errors.new_literal(err_nil_callback, .invalid_input, 'nil trial callback')
+	}
+	started_at := spec.clk.now_wall() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to read wall clock')
+	}
+	start_mono := spec.clk.now_mono_ns() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to read monotonic clock')
+	}
+
+	mut rep := RunReport{
+		stat:      .succeeded
+		tuple_idx: trial_idx
+		spec_dig:  spec.digest
+		in_dig:    spec.in_digest
+		run_seed:  spec.base_seed
+		started:   started_at
+		arts:      []Artifact{cap: spec.lim_artifacts}
+	}
+
+	mut buckets := []MetricBucket{cap: spec.lim_metrics}
+	defer {
+		unsafe {
+			for i := 0; i < buckets.len; i++ {
+				if buckets[i].name.len > 0 {
+					buckets[i].name.free()
+				}
+				if buckets[i].values.cap > 0 {
+					buckets[i].values.free()
+				}
+			}
+			if buckets.cap > 0 {
+				buckets.free()
+			}
+		}
+	}
+
+	for r := 0; r < spec.n_replicates; r++ {
+		if _ := ctx.check() {
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == bctx.err_deadline_exceeded {
+				rep.stat = .deadline_exceeded
+			} else {
+				rep.stat = .canceled
+			}
+			break
+		}
+		rep_seed := spec.base_seed.derive(trial_idx, u64(r)) or {
+			rep.destroy()
+			return err
+		}
+		t_input := TrialInput{
+			seed:            rep_seed
+			trial_index:     trial_idx
+			replicate_index: r
+			params:          spec.sorted_params
+		}
+		mut t_out := TrialOutput{
+			max_metrics:   spec.lim_metrics
+			max_artifacts: spec.lim_artifacts
+			nan_pol:       spec.nan_pol
+			metrics:       []RecordedMetric{cap: spec.lim_metrics}
+			arts:          []Artifact{cap: spec.lim_artifacts}
+			initialized:   true
+		}
+		if _ := runner(ctx, &t_input, mut t_out, user_data) {
+		} else {
+			rep.rep_attempted++
+			if rep.rep_failed == 0 {
+				rep.fail_code = errors.code_of(err)
+				rep.fail_cat = errors.category_of(err)
+			}
+			errors.destroy_error(err)
+			t_out.destroy()
+			rep.rep_failed++
+			if spec.rep_fail_pol == .stop_on_first_failure {
+				break
+			}
+			continue
+		}
+
+		// Check aggregate limits before committing replicate outputs.
+		mut limit_hit := rep.arts.len + t_out.arts.len > spec.lim_artifacts
+		if !limit_hit {
+			mut new_names := 0
+			for m in t_out.metrics {
+				if find_bucket_idx(buckets, m.name) < 0 {
+					new_names++
+				}
+			}
+			if buckets.len + new_names > spec.lim_metrics {
+				limit_hit = true
+			}
+		}
+		if limit_hit {
+			rep.rep_attempted++
+			if rep.rep_failed == 0 {
+				rep.fail_code = err_limit_exceeded
+				rep.fail_cat = .limit_exceeded
+			}
+			t_out.destroy()
+			rep.rep_failed++
+			if spec.rep_fail_pol == .stop_on_first_failure {
+				break
+			}
+			continue
+		}
+
+		rep.rep_attempted++
+		rep.rep_succeeded++
+		for m in t_out.metrics {
+			bidx := find_bucket_idx(buckets, m.name)
+			if bidx >= 0 {
+				if buckets[bidx].values.len < buckets[bidx].values.cap {
+					buckets[bidx].values << m.value
+				}
+			} else {
+				mut vals := []f64{cap: spec.n_replicates}
+				vals << m.value
+				buckets << MetricBucket{
+					name:   clone_str(m.name)
+					values: vals
+				}
+			}
+		}
+		for i := 0; i < t_out.arts.len; i++ {
+			rep.arts << t_out.arts[i]
+			t_out.arts[i] = Artifact{}
+		}
+		t_out.destroy()
+	}
+
+	if rep.stat == .succeeded && rep.rep_failed > 0 {
+		rep.stat = .failed
+	}
+	end_mono := spec.clk.now_mono_ns() or {
+		rep.destroy()
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to read monotonic clock')
+	}
+	rep.elapsed = if end_mono >= start_mono { end_mono - start_mono } else { 0 }
+
+	sort_buckets_by_name(mut buckets)
+	rep.summaries = []MetricSummary{cap: buckets.len}
+	for i := 0; i < buckets.len; i++ {
+		cnt := buckets[i].values.len
+		mut mean_failed := false
+		m_val := numeric.mean(buckets[i].values, spec.nan_pol) or {
+			errors.destroy_error(err)
+			mean_failed = true
+			0.0
+		}
+		if mean_failed {
+			rep.stat = .failed
+			if rep.fail_code == 0 {
+				rep.fail_code = err_nan_or_inf
+				rep.fail_cat = .invalid_input
+			}
+			continue
+		}
+		mut min_v := buckets[i].values[0]
+		mut max_v := buckets[i].values[0]
+		for v in buckets[i].values {
+			if v < min_v {
+				min_v = v
+			}
+			if v > max_v {
+				max_v = v
+			}
+		}
+		if cnt == 1 {
+			rep.summaries << MetricSummary{
+				name:             clone_str(buckets[i].name)
+				count:            1
+				mean:             m_val
+				min_val:          min_v
+				max_val:          max_v
+				uncertainty_kind: .unavailable_single_sample
+				stddev_val:       0.0
+				sem_val:          0.0
+			}
+		} else {
+			mut var_failed := false
+			var := numeric.variance(buckets[i].values, 1, spec.nan_pol) or {
+				errors.destroy_error(err)
+				var_failed = true
+				0.0
+			}
+			if var_failed {
+				rep.stat = .failed
+				if rep.fail_code == 0 {
+					rep.fail_code = err_nan_or_inf
+					rep.fail_cat = .invalid_input
+				}
+				continue
+			}
+			sd := math.sqrt(var)
+			sem := sd / math.sqrt(f64(cnt))
+			rep.summaries << MetricSummary{
+				name:             clone_str(buckets[i].name)
+				count:            cnt
+				mean:             m_val
+				min_val:          min_v
+				max_val:          max_v
+				uncertainty_kind: .standard_error_mean
+				stddev_val:       sd
+				sem_val:          sem
+			}
+		}
+	}
+
+	rep.repro_dig = compute_repro_digest(rep)
+	rep.rec_dig = compute_record_digest(rep)
+	rep.initialized = true
+	return rep
+}
+
+fn build_trial_spec_for_tuple(base_spec &ExperimentSpec, sweep &ParameterSweep, tuple_idx int) !ExperimentSpec {
+	mut idxs := []int{len: sweep.owned_axes.len}
+	defer {
+		unsafe { idxs.free() }
+	}
+	mut rem := tuple_idx
+	for i := sweep.owned_axes.len - 1; i >= 0; i-- {
+		n := sweep.owned_axes[i].values.len
+		idxs[i] = rem % n
+		rem /= n
+	}
+	for a := 0; a < sweep.owned_axes.len; a++ {
+		sweep.owned_axes[a].values[idxs[a]].validate(base_spec.nan_pol)!
+	}
+
+	mut out := ExperimentSpec{}
+	out.exp_name = base_spec.exp_name.clone()
+	out.exp_protocol = base_spec.exp_protocol.clone()
+	out.exp_version = base_spec.exp_version.clone()
+	out.env_lbl = base_spec.env_lbl.clone()
+	out.pin = inspect.ToolchainPin{
+		v_version:   base_spec.pin.v_version.clone()
+		v_commit:    base_spec.pin.v_commit.clone()
+		c_compiler:  base_spec.pin.c_compiler.clone()
+		target_os:   base_spec.pin.target_os.clone()
+		target_arch: base_spec.pin.target_arch.clone()
+	}
+	out.in_digest = base_spec.in_digest
+	out.base_seed = base_spec.base_seed
+	out.n_replicates = base_spec.n_replicates
+	out.rep_fail_pol = base_spec.rep_fail_pol
+	out.lim_metrics = base_spec.lim_metrics
+	out.lim_artifacts = base_spec.lim_artifacts
+	out.nan_pol = base_spec.nan_pol
+	out.clk = base_spec.clk
+	out.sorted_params = []Param{cap: base_spec.sorted_params.len + sweep.owned_axes.len}
+
+	for p in base_spec.sorted_params {
+		mut overridden := false
+		for ax in sweep.owned_axes {
+			if ax.name == p.name {
+				overridden = true
+				break
+			}
+		}
+		if !overridden {
+			out.sorted_params << clone_param(p)
+		}
+	}
+	for a := 0; a < sweep.owned_axes.len; a++ {
+		out.sorted_params << Param{
+			name:  clone_str(sweep.owned_axes[a].name)
+			value: clone_param_value(sweep.owned_axes[a].values[idxs[a]])
+		}
+	}
+	sort_params_by_name(mut out.sorted_params)
+	out.digest = compute_spec_digest(out)
+	out.initialized = true
+	return out
+}
+
 // run executes `spec` for `spec.replicates()` replicates using deterministic derived seeds
 // and cooperative `ctx`, returning an owned RunReport recording metrics, artifacts, and failures.
 pub fn run(ctx &bctx.Context, spec &ExperimentSpec, runner TrialFn, user_data voidptr) !RunReport {
-	_ = ctx
-	_ = spec
-	_ = runner
-	_ = user_data
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if spec == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized experiment spec')
+	}
+	return run_single_trial(ctx, *spec, 0, runner, user_data)
 }
 
 // run_with_meters executes `spec` like `run` while recording trial/failure counts and
 // elapsed duration into `em`.
 pub fn run_with_meters(ctx &bctx.Context, spec &ExperimentSpec, runner TrialFn, user_data voidptr, mut em ExperimentMeters) !RunReport {
-	_ = ctx
-	_ = spec
-	_ = runner
-	_ = user_data
-	_ = em
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if spec == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized experiment spec')
+	}
+	if !em.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized experiment meters')
+	}
+	mut rep := run_single_trial(ctx, *spec, 0, runner, user_data)!
+	em.record_trial(rep.stat, rep.elapsed) or {
+		rep.destroy()
+		return err
+	}
+	return rep
+}
+
+fn run_sweep_internal(ctx &bctx.Context, base_spec &ExperimentSpec, sweep &ParameterSweep, runner TrialFn, user_data voidptr, mut em ExperimentMeters, use_meters bool) !SweepReport {
+	if ctx == unsafe { nil } || !ctx.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized context')
+	}
+	if base_spec == unsafe { nil } || !base_spec.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized base experiment spec')
+	}
+	if sweep == unsafe { nil } || !sweep.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized parameter sweep')
+	}
+	if runner == unsafe { nil } {
+		return errors.new_literal(err_nil_callback, .invalid_input, 'nil trial callback')
+	}
+	if use_meters && !em.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized experiment meters')
+	}
+	if base_spec.n_replicates > sweep.lims.max_replicates {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'base_spec replicates exceeds sweep max_replicates')
+	}
+	for ax in sweep.owned_axes {
+		for v in ax.values {
+			v.validate(base_spec.nan_pol)!
+		}
+	}
+
+	mut sr := SweepReport{
+		stat:      .succeeded
+		n_planned: sweep.total_trials
+		results:   []RunReport{cap: sweep.total_trials}
+	}
+
+	for pos := 0; pos < sweep.total_trials; pos++ {
+		if _ := ctx.check() {
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			sr.stat = if code == bctx.err_deadline_exceeded {
+				RunStatus.deadline_exceeded
+			} else {
+				RunStatus.canceled
+			}
+			break
+		}
+		tuple_idx := sweep.trial_order[pos]
+		mut trial_spec := build_trial_spec_for_tuple(base_spec, sweep, tuple_idx) or {
+			sr.destroy()
+			return err
+		}
+		mut r := run_single_trial(ctx, trial_spec, u64(tuple_idx), runner, user_data) or {
+			trial_spec.destroy()
+			sr.destroy()
+			return err
+		}
+		trial_spec.destroy()
+		if use_meters {
+			em.record_trial(r.stat, r.elapsed) or {
+				r.destroy()
+				sr.destroy()
+				return err
+			}
+		}
+		sr.results << r
+		sr.n_executed++
+		if r.stat == .succeeded {
+			sr.n_succeeded++
+		} else if r.stat == .failed {
+			sr.n_failed++
+			if sweep.fail_policy == .stop_on_first_failure {
+				sr.stat = .failed
+				break
+			}
+		} else {
+			sr.stat = r.stat
+			break
+		}
+	}
+
+	if sr.stat == .succeeded && sr.n_failed > 0 {
+		sr.stat = .failed
+	}
+	sr.sweep_dig = compute_sweep_repro_digest(sr)
+	sr.initialized = true
+	return sr
 }
 
 // run_sweep executes `sweep` over `base_spec` checking cooperative `ctx` and
 // honoring `sweep.failure_policy()`.
 pub fn run_sweep(ctx &bctx.Context, base_spec &ExperimentSpec, sweep &ParameterSweep, runner TrialFn, user_data voidptr) !SweepReport {
-	_ = ctx
-	_ = base_spec
-	_ = sweep
-	_ = runner
-	_ = user_data
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	mut dummy := ExperimentMeters{}
+	return run_sweep_internal(ctx, base_spec, sweep, runner, user_data, mut dummy, false)
 }
 
 // run_sweep_with_meters executes `sweep` like `run_sweep` while recording telemetry into `em`.
 pub fn run_sweep_with_meters(ctx &bctx.Context, base_spec &ExperimentSpec, sweep &ParameterSweep, runner TrialFn, user_data voidptr, mut em ExperimentMeters) !SweepReport {
-	_ = ctx
-	_ = base_spec
-	_ = sweep
-	_ = runner
-	_ = user_data
-	_ = em
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	return run_sweep_internal(ctx, base_spec, sweep, runner, user_data, mut em, true)
 }

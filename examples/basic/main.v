@@ -66,7 +66,9 @@ fn run() ! {
 		path.destroy()
 	}
 	cost := path.total_cost()!
-	println('science ${science.version}: cg_iters=${rep.iterations} path_cost=${cost}')
+	assert cost == 4.0
+	assert science.version == '0.1.0'
+	println('science basic example: ok')
 }
 
 fn main() {

@@ -94,7 +94,7 @@ fn run() ! {
 		csol.destroy()
 	}
 	assert csol.report().status == .converged
-	println('solvers example: ode_steps=${ode_sol.report().accepted_steps} bvp_iters=${bvp_sol.report().iterations} opt_iters=${csol.report().iterations}')
+	println('science solvers example: ok')
 }
 
 fn main() {

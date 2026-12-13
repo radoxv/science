@@ -45,8 +45,10 @@ interop, sparse matrix norms, and algebraic preconditioners (`Preconditioner`).
 - **`SparseBuilder`**: bounded triplet staging (`new_sparse_builder`,
   `new_sparse_builder_with_budget`). `add(row, col, val) !` and
   `add_triplets(entries) !` validate bounds, finiteness, and capacity before
-  mutating (error-atomic). `build_coo() !`, `build_csr() !`, and
-  `build_csc() !` normalize without mutating the builder in strict order:
+  mutating (error-atomic). `build_coo() !` snapshots staged triplets without
+  mutating the builder (normalization happens in `build_csr()`, `build_csc()`,
+  `Coo.to_csr()`, and `Coo.to_csc()`). `build_csr() !` and `build_csc() !`
+  normalize without mutating the builder in strict order:
   **(1)** resolve duplicates in insertion order, **(2)** validate aggregate
   finiteness under `nan_policy`, **(3)** apply `zero_drop` (`val == 0.0` for
   `.drop_exact_zero`, `|val| <= drop_tol` for `.drop_below_tol`).
@@ -58,7 +60,7 @@ interop, sparse matrix norms, and algebraic preconditioners (`Preconditioner`).
   strictly ascending unique column indices per row and monotonic offsets
   (zero-entry `nnz == 0` matrices are valid and do not allocate entry buffers).
   Supports `new_csr(...) !`, `new_csr_from_dense(view, drop_tol, nan_policy) !`,
-  `get(row, col) !f64` ($O(\log \text{deg})$ via `collections.search`),
+  `get(row, col) !f64` ($O(\log \text{deg})$ binary search),
   `diagonal_into(mut dst) !`, `copy_row_into(mut dst_cols, mut dst_vals, row) !int`,
   `mul_vec_into(x, mut dst, cfg) !` (when `cfg.beta == 0.0` including `-0.0`,
   overwrites `dst` without reading prior `dst` values),

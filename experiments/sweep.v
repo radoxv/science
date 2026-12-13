@@ -35,6 +35,10 @@ pub fn (l SweepLimits) validate() ! {
 	if l.max_trials <= 0 || l.max_axes <= 0 || l.max_values_per_axis <= 0 || l.max_replicates <= 0 {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'sweep limits must be positive')
 	}
+	if u64(l.max_trials) > max_u32_bound || u64(l.max_axes) > max_u32_bound
+		|| u64(l.max_values_per_axis) > max_u32_bound || u64(l.max_replicates) > max_u32_bound {
+		return errors.new_literal(err_overflow, .invalid_input, 'sweep limit exceeds u32 canonical limit')
+	}
 }
 
 // ParameterAxis defines one named parameter dimension and its ordered candidate values.
@@ -73,6 +77,9 @@ pub fn (c SweepConfig) validate() ! {
 	if c.axes.len == 0 {
 		return errors.new_literal(err_invalid_sweep, .invalid_input, 'sweep requires at least one parameter axis')
 	}
+	if u64(c.axes.len) > max_u32_bound {
+		return errors.new_literal(err_overflow, .invalid_input, 'sweep axis count exceeds u32 canonical limit')
+	}
 	if c.axes.len > c.limits.max_axes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'axis count exceeds max_axes')
 	}
@@ -81,6 +88,9 @@ pub fn (c SweepConfig) validate() ! {
 		ax := c.axes[i]
 		if ax.name == '' || ax.values.len == 0 {
 			return errors.new_literal(err_invalid_sweep, .invalid_input, 'axis name and values must be non-empty')
+		}
+		if u64(ax.name.len) > max_u32_bound || u64(ax.values.len) > max_u32_bound {
+			return errors.new_literal(err_overflow, .invalid_input, 'sweep axis length exceeds u32 canonical limit')
 		}
 		if ax.values.len > c.limits.max_values_per_axis {
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'axis values exceed max_values_per_axis')
@@ -124,7 +134,49 @@ mut:
 // new_parameter_sweep constructs an owned validated ParameterSweep from cfg.
 pub fn new_parameter_sweep(cfg SweepConfig) !ParameterSweep {
 	cfg.validate()!
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	mut total := 1
+	for ax in cfg.axes {
+		total *= ax.values.len
+	}
+	mut out := ParameterSweep{}
+	out.order_mode = cfg.order
+	out.fail_policy = cfg.failure_policy
+	out.shuf_seed = cfg.shuffle_seed
+	out.lims = cfg.limits
+	out.nan_pol = cfg.nan_policy
+	out.total_trials = total
+	out.owned_axes = []ParameterAxis{cap: cfg.axes.len}
+	for ax in cfg.axes {
+		mut vals := []ParamValue{cap: ax.values.len}
+		for v in ax.values {
+			vals << clone_param_value(v)
+		}
+		out.owned_axes << ParameterAxis{
+			name:   clone_str(ax.name)
+			values: vals
+		}
+	}
+	out.trial_order = []int{cap: total}
+	for i := 0; i < total; i++ {
+		out.trial_order << i
+	}
+	if cfg.order == .shuffled_deterministic {
+		mut rng := cfg.shuffle_seed.new_rng() or {
+			out.destroy()
+			return err
+		}
+		for i := total - 1; i > 0; i-- {
+			j := int(rng.next_u64_bounded(u64(i + 1)) or {
+				out.destroy()
+				return err
+			})
+			tmp := out.trial_order[i]
+			out.trial_order[i] = out.trial_order[j]
+			out.trial_order[j] = tmp
+		}
+	}
+	out.initialized = true
+	return out
 }
 
 // is_valid reports whether s holds a live initialized ParameterSweep.

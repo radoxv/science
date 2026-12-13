@@ -78,15 +78,20 @@ pub fn (s &Poisson1dSolution) spacing() f64 {
 
 // copy_values_into copies all `node_count()` coordinates and nodal values into `dst_x` and `dst_u`.
 pub fn (s &Poisson1dSolution) copy_values_into(mut dst_x []f64, mut dst_u []f64) !int {
-	_ = dst_x
-	_ = dst_u
 	if !s.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized poisson 1d solution')
 	}
 	if !s.rep.has_solution() || !s.has_bufs {
 		return errors.new_literal(err_no_solution, .invalid_input, 'poisson 1d solve did not converge')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if dst_x.len != s.n_nodes || dst_u.len != s.n_nodes {
+		return errors.new_literal(err_shape_mismatch, .invalid_input, 'poisson 1d destination slice length mismatch')
+	}
+	for i := 0; i < s.n_nodes; i++ {
+		dst_x[i] = s.x_buf.at(i) or { return map_alloc_error(err) }
+		dst_u[i] = s.u_buf.at(i) or { return map_alloc_error(err) }
+	}
+	return s.n_nodes
 }
 
 // destroy releases owned grid buffers idempotently.
@@ -102,14 +107,140 @@ pub fn (mut s Poisson1dSolution) destroy() {
 // the right-hand-side vector into `dst` (length == `prob.interior_nodes`) error-atomically.
 pub fn assemble_poisson_1d_into(prob Poisson1dProblem, mut dst []f64) !sparse.Csr {
 	prob.validate()!
-	_ = dst
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	n := prob.interior_nodes
+	if dst.len != n {
+		return errors.new_literal(err_shape_mismatch, .invalid_input, 'poisson 1d rhs destination length mismatch')
+	}
+	h := (prob.x1 - prob.x0) / f64(n + 1)
+	if !math.is_finite(h) || h <= 0.0 {
+		return errors.new_literal(err_overflow, .invalid_input, 'poisson 1d grid spacing overflows or is non-positive')
+	}
+	inv_h := 1.0 / h
+	inv_h2 := inv_h * inv_h
+	if !math.is_finite(inv_h) || !math.is_finite(inv_h2) || inv_h2 == 0.0 {
+		return errors.new_literal(err_overflow, .invalid_input, 'poisson 1d grid spacing squared overflows or underflows to zero')
+	}
+	mut rhs_tmp := []f64{len: n, init: 0.0}
+	defer {
+		unsafe { rhs_tmp.free() }
+	}
+	for i := 0; i < n; i++ {
+		xi := prob.x0 + f64(i + 1) * h
+		fi := prob.rhs(xi, prob.user_data) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_callback_failed, .unavailable, 'poisson 1d rhs callback failed')
+		}
+		if !math.is_finite(fi) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'poisson 1d rhs returned non-finite value')
+		}
+		rhs_tmp[i] = fi
+	}
+	rhs_tmp[0] += prob.u_left * inv_h2
+	rhs_tmp[n - 1] += prob.u_right * inv_h2
+	if !math.is_finite(rhs_tmp[0]) || !math.is_finite(rhs_tmp[n - 1]) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite poisson 1d boundary contribution')
+	}
+
+	nnz := 3 * n - 2
+	mut rp := []int{len: n + 1, init: 0}
+	mut ci := []int{len: nnz, init: 0}
+	mut vals := []f64{len: nnz, init: 0.0}
+	defer {
+		unsafe {
+			rp.free()
+			ci.free()
+			vals.free()
+		}
+	}
+	diag := 2.0 * inv_h2
+	off := -inv_h2
+	mut pos := 0
+	for i := 0; i < n; i++ {
+		rp[i] = pos
+		if i > 0 {
+			ci[pos] = i - 1
+			vals[pos] = off
+			pos++
+		}
+		ci[pos] = i
+		vals[pos] = diag
+		pos++
+		if i < n - 1 {
+			ci[pos] = i + 1
+			vals[pos] = off
+			pos++
+		}
+	}
+	rp[n] = pos
+	csr := sparse.new_csr(n, n, rp, ci, vals, .reject) or { return map_sparse_err(err) }
+	for i := 0; i < n; i++ {
+		dst[i] = rhs_tmp[i]
+	}
+	return csr
 }
 
 // solve_poisson_1d assembles and solves the 1D Dirichlet Poisson BVP using `linear_cfg`.
 pub fn solve_poisson_1d(ctx &bctx.Context, prob Poisson1dProblem, linear_cfg LinearSolveConfig) !Poisson1dSolution {
-	_ = ctx
 	prob.validate()!
 	linear_cfg.validate()!
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	n := prob.interior_nodes
+	h := (prob.x1 - prob.x0) / f64(n + 1)
+	n_nodes := n + 2
+	mut rhs := []f64{len: n, init: 0.0}
+	mut u_int := []f64{len: n, init: 0.0}
+	defer {
+		unsafe {
+			rhs.free()
+			u_int.free()
+		}
+	}
+	mut a := assemble_poisson_1d_into(prob, mut rhs)!
+	mut a_arr := [a]
+	defer {
+		a_arr[0].destroy()
+		unsafe { a_arr.free() }
+	}
+	solver := new_linear_solver(linear_cfg)!
+	a_ptr := unsafe { &a_arr[0] }
+	rep := solver.solve_into(ctx, a_ptr, rhs, mut u_int)!
+	if !rep.has_solution() {
+		return Poisson1dSolution{
+			rep:         rep
+			n_nodes:     n_nodes
+			grid_h:      h
+			has_bufs:    false
+			initialized: true
+		}
+	}
+	mut x_buf := alloc_buf[f64](n_nodes)!
+	mut ok := false
+	defer {
+		if !ok {
+			x_buf.destroy()
+		}
+	}
+	mut u_buf := alloc_buf[f64](n_nodes)!
+	defer {
+		if !ok {
+			u_buf.destroy()
+		}
+	}
+	x_buf.set(0, prob.x0) or { return map_alloc_error(err) }
+	u_buf.set(0, prob.u_left) or { return map_alloc_error(err) }
+	for i := 0; i < n; i++ {
+		x_buf.set(i + 1, prob.x0 + f64(i + 1) * h) or { return map_alloc_error(err) }
+		u_buf.set(i + 1, u_int[i]) or { return map_alloc_error(err) }
+	}
+	x_buf.set(n + 1, prob.x1) or { return map_alloc_error(err) }
+	u_buf.set(n + 1, prob.u_right) or { return map_alloc_error(err) }
+	ok = true
+	return Poisson1dSolution{
+		rep:         rep
+		n_nodes:     n_nodes
+		grid_h:      h
+		x_buf:       x_buf
+		u_buf:       u_buf
+		has_bufs:    true
+		initialized: true
+	}
 }

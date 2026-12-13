@@ -19,8 +19,6 @@ pub const err_domain_error = 231507
 pub const err_method_mismatch = 231508
 pub const err_length_mismatch = 231509
 
-const err_stub_not_impl = 230499
-
 // RoundingMode selects directed rounding semantics for interval operations.
 // Zero value `.unset` fails closed. Only `.outward` guarantees enclosure.
 pub enum RoundingMode {

@@ -52,12 +52,27 @@ pub fn (s Seed) version_tag() string {
 // derive deterministically computes a distinct child Seed for `(trial_index, replicate_index)`
 // using documented SplitMix64 domain-separated mixing while preserving `s.algorithm()`.
 pub fn (s Seed) derive(trial_index u64, replicate_index u64) !Seed {
-	_ = trial_index
-	_ = replicate_index
 	if !s.is_valid() {
 		return errors.new_literal(err_invalid_seed, .invalid_input, 'uninitialized seed')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	k := u64(s.algo) * u64(0x9e3779b97f4a7c15)
+	lo := sm64((s.raw.lo ^ k ^ (trial_index * u64(0xbf58476d1ce4e5b9))) + u64(0x9e3779b97f4a7c15))
+	hi := sm64((s.raw.hi ^ lo ^ (replicate_index * u64(0x94d049bb133111eb))) + u64(0x9e3779b97f4a7c15))
+	return Seed{
+		raw:         random.Seed{
+			lo: lo
+			hi: hi
+		}
+		algo:        s.algo
+		initialized: true
+	}
+}
+
+@[inline]
+fn sm64(x u64) u64 {
+	y := (x ^ (x >> 30)) * u64(0xbf58476d1ce4e5b9)
+	z := (y ^ (y >> 27)) * u64(0x94d049bb133111eb)
+	return z ^ (z >> 31)
 }
 
 // new_rng instantiates a fresh deterministic `kernels.random.Rng` from s.

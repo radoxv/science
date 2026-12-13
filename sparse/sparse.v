@@ -4,6 +4,7 @@
 module sparse
 
 import base.errors
+import base.resources
 import kernels
 import math
 import memory
@@ -24,7 +25,89 @@ pub const err_overflow = 230512
 pub const err_allocation_failed = 230513
 pub const err_unsupported_device = 230514
 
-const err_stub_not_impl = 230499
+fn map_alloc_error(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	return match code {
+		memory.err_overflow, resources.err_overflow {
+			errors.new_literal(err_overflow, .invalid_input, 'sparse allocation size overflow')
+		}
+		memory.err_limit_exceeded, resources.err_limit_exceeded {
+			errors.new_literal(err_limit_exceeded, .limit_exceeded, 'sparse allocation budget exceeded')
+		}
+		memory.err_invalid_size {
+			errors.new_literal(err_invalid_shape, .invalid_input, 'invalid sparse buffer size')
+		}
+		resources.err_closed, resources.err_uninitialized, resources.err_invalid_limit,
+		resources.err_invalid_amount {
+			errors.new_literal(err_invalid_policy, .invalid_input, 'invalid or closed sparse allocation budget')
+		}
+		else {
+			errors.new_literal(err_allocation_failed, .unavailable, 'sparse buffer allocation failed')
+		}
+	}
+}
+
+fn alloc_buf[T](count int) !memory.Buffer[T] {
+	if buf := memory.buffer[T](count) {
+		return buf
+	} else {
+		return map_alloc_error(err)
+	}
+}
+
+fn alloc_buf_with_budget[T](count int, mut budget resources.Budget) !memory.Buffer[T] {
+	if buf := memory.buffer_with_budget[T](count, mut budget) {
+		return buf
+	} else {
+		return map_alloc_error(err)
+	}
+}
+
+fn check_slice_overlap_f64(x []f64, dst []f64, policy memory.AliasPolicy) ! {
+	if policy == .unset {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset alias policy')
+	}
+	if x.len == 0 || dst.len == 0 {
+		return
+	}
+	x_start := u64(x.data)
+	dst_start := u64(dst.data)
+	x_end := x_start + u64(x.len) * u64(sizeof(f64))
+	dst_end := dst_start + u64(dst.len) * u64(sizeof(f64))
+	if x_start < dst_end && dst_start < x_end && policy == .forbid_overlap {
+		return errors.new_literal(err_overlap_denied, .conflict, 'overlapping x and dst denied by policy')
+	}
+}
+
+fn validate_finite_slice(vals []f64, policy kernels.NanPolicy) ! {
+	if policy != .reject {
+		return
+	}
+	for v in vals {
+		if !math.is_finite(v) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite value under reject policy')
+		}
+	}
+}
+
+fn find_sorted_int(buf &memory.Buffer[int], start int, end int, target int) !int {
+	mut lo := start
+	mut hi := end
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		v := buf.at(mid)!
+		if v == target {
+			return mid
+		}
+		if v < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return -1
+}
 
 // DuplicatePolicy controls how duplicate `(row, col)` triplets are normalized.
 // Zero value `.unset` fails closed.

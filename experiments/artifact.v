@@ -52,21 +52,30 @@ mut:
 // new_artifact_from_bytes computes the SHA-256 digest of `payload` via `inspect.sha256_bytes`
 // and constructs an owned Artifact.
 pub fn new_artifact_from_bytes(name string, origin string, media_type string, payload []u8) !Artifact {
-	_ = name
-	_ = origin
-	_ = media_type
-	_ = payload
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if name == '' || origin == '' || media_type == '' {
+		return errors.new_literal(err_invalid_artifact, .invalid_input, 'artifact name, origin, and media_type are required')
+	}
+	dig := inspect.sha256_bytes(payload)
+	return new_artifact_with_digest(name, origin, media_type, dig, u64(payload.len))
 }
 
 // new_artifact_with_digest constructs an owned Artifact from a pre-validated `inspect.Digest`.
 pub fn new_artifact_with_digest(name string, origin string, media_type string, digest inspect.Digest, byte_len u64) !Artifact {
-	_ = name
-	_ = origin
-	_ = media_type
-	_ = digest
-	_ = byte_len
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if name == '' || origin == '' || media_type == '' || !digest.is_valid() {
+		return errors.new_literal(err_invalid_artifact, .invalid_input, 'invalid artifact metadata or digest')
+	}
+	if u64(name.len) > max_u32_bound || u64(origin.len) > max_u32_bound
+		|| u64(media_type.len) > max_u32_bound {
+		return errors.new_literal(err_overflow, .invalid_input, 'artifact metadata length exceeds u32 canonical limit')
+	}
+	mut out := Artifact{}
+	out.art_name = name.clone()
+	out.art_origin = origin.clone()
+	out.art_media = media_type.clone()
+	out.art_digest = digest
+	out.art_bytes = byte_len
+	out.initialized = true
+	return out
 }
 
 // is_valid reports whether a holds a live initialized Artifact.

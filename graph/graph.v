@@ -8,7 +8,9 @@ module graph
 import base.errors
 import base.resources
 import kernels
+import math
 import memory
+import sync.stdatomic
 
 // Stable local error codes for module science.graph (232000..232499).
 pub const err_invalid_policy = 232001
@@ -32,7 +34,46 @@ pub const err_nan_or_inf = 232018
 pub const err_allocation_failed = 232019
 pub const err_undirected_required = 232020
 
-const err_stub_not_impl = 230499
+struct GraphIdCounter {
+mut:
+	next u64 = 1
+}
+
+const graph_id_counter = GraphIdCounter{}
+
+fn next_graph_id() !u64 {
+	ptr := unsafe { &u64(&graph_id_counter.next) }
+	for {
+		cur := stdatomic.load_u64(ptr)
+		if cur == max_u64 {
+			return errors.new_literal(err_overflow, .invalid_input, 'graph id overflow')
+		}
+		if stdatomic.compare_and_swap_u64(ptr, cur, cur + 1) {
+			return cur
+		}
+	}
+	return 0
+}
+
+fn translate_mem_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == memory.err_overflow {
+		return errors.new_literal(err_overflow, .invalid_input, 'graph buffer size overflow')
+	}
+	if code == memory.err_limit_exceeded || code == resources.err_limit_exceeded {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'graph buffer budget exceeded')
+	}
+	return errors.new_literal(err_allocation_failed, .unavailable, 'graph buffer allocation failed')
+}
+
+fn alloc_buf[T](count int) !memory.Buffer[T] {
+	return memory.buffer[T](count) or { return translate_mem_err(err) }
+}
+
+fn alloc_buf_with_budget[T](count int, mut budget resources.Budget) !memory.Buffer[T] {
+	return memory.buffer_with_budget[T](count, mut budget) or { return translate_mem_err(err) }
+}
 
 // Directedness selects directed or undirected graph edge orientation.
 // Zero value `.unset` fails closed.
@@ -177,14 +218,45 @@ mut:
 // new_graph_builder constructs a bounded GraphBuilder from validated cfg.
 pub fn new_graph_builder(cfg GraphBuilderConfig) !GraphBuilder {
 	cfg.validate()!
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	mut b := GraphBuilder{
+		cfg:         cfg
+		count:       0
+		initialized: true
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			b.destroy()
+		}
+	}
+	b.src_buf = alloc_buf[int](cfg.max_edges)!
+	b.dst_buf = alloc_buf[int](cfg.max_edges)!
+	b.w_buf = alloc_buf[f64](cfg.max_edges)!
+	b.lbl_buf = alloc_buf[u32](cfg.max_edges)!
+	ok = true
+	return b
 }
 
 // new_graph_builder_with_budget constructs a GraphBuilder reserving backing storage from budget.
 pub fn new_graph_builder_with_budget(cfg GraphBuilderConfig, mut budget resources.Budget) !GraphBuilder {
 	cfg.validate()!
-	_ = budget
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	mut b := GraphBuilder{
+		cfg:         cfg
+		count:       0
+		initialized: true
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			b.destroy()
+		}
+	}
+	b.src_buf = alloc_buf_with_budget[int](cfg.max_edges, mut budget)!
+	b.dst_buf = alloc_buf_with_budget[int](cfg.max_edges, mut budget)!
+	b.w_buf = alloc_buf_with_budget[f64](cfg.max_edges, mut budget)!
+	b.lbl_buf = alloc_buf_with_budget[u32](cfg.max_edges, mut budget)!
+	ok = true
+	return b
 }
 
 // is_valid reports whether b holds an initialized GraphBuilder.
@@ -209,17 +281,128 @@ pub fn (mut b GraphBuilder) add_edge(src int, dst int, weight f64) ! {
 
 // add_labeled_edge appends a validated Edge atomically.
 pub fn (mut b GraphBuilder) add_labeled_edge(edge Edge) ! {
-	_ = edge
 	if !b.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized graph builder')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if edge.src < 0 || edge.src >= b.cfg.node_count || edge.dst < 0
+		|| edge.dst >= b.cfg.node_count {
+		return errors.new_literal(err_invalid_edge, .invalid_input, 'edge endpoint out of bounds')
+	}
+	if edge.src == edge.dst && b.cfg.self_loop_policy == .reject {
+		return errors.new_literal(err_self_loop_denied, .invalid_input, 'self-loop edge denied by policy')
+	}
+	if math.is_nan(edge.weight) || math.is_inf(edge.weight, 0) {
+		if b.cfg.nan_policy == .reject {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite edge weight rejected')
+		}
+	}
+	if edge.weight < 0.0 && b.cfg.weight_policy == .non_negative_only {
+		return errors.new_literal(err_negative_weight, .invalid_input, 'negative edge weight denied by policy')
+	}
+	if b.count >= b.cfg.max_edges {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'graph builder edge capacity exceeded')
+	}
+	b.src_buf.set(b.count, edge.src)!
+	b.dst_buf.set(b.count, edge.dst)!
+	b.w_buf.set(b.count, edge.weight)!
+	b.lbl_buf.set(b.count, edge.label)!
+	b.count++
 }
 
 // clear removes all staged edges while retaining capacity.
 pub fn (mut b GraphBuilder) clear() {
 	if b.is_valid() {
 		b.count = 0
+	}
+}
+
+fn compare_edges(a &Edge, b &Edge) int {
+	if a.src < b.src {
+		return -1
+	}
+	if a.src > b.src {
+		return 1
+	}
+	if a.dst < b.dst {
+		return -1
+	}
+	if a.dst > b.dst {
+		return 1
+	}
+	if a.weight < b.weight {
+		return -1
+	}
+	if a.weight > b.weight {
+		return 1
+	}
+	if a.label < b.label {
+		return -1
+	}
+	if a.label > b.label {
+		return 1
+	}
+	return 0
+}
+
+fn checked_arc_cap(n_logical int, dir Directedness) !int {
+	if dir == .undirected {
+		cap := memory.checked_mul_u64(u64(n_logical), 2) or {
+			return errors.new_literal(err_overflow, .invalid_input, 'undirected arc count overflow')
+		}
+		if cap > u64(max_int) {
+			return errors.new_literal(err_overflow, .invalid_input, 'arc count overflow')
+		}
+		return int(cap)
+	}
+	return n_logical
+}
+
+fn alloc_csr_graph(gid u64, dir Directedness, n int, n_edges int, n_arcs int, has_neg bool, has_loops bool) !CsrGraph {
+	mut g := CsrGraph{
+		gid:          gid
+		ver:          1
+		dir:          dir
+		n_nodes:      n
+		n_edges:      n_edges
+		n_arcs:       n_arcs
+		has_neg:      has_neg
+		has_loops:    has_loops
+		has_arc_bufs: n_arcs > 0
+		initialized:  true
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			g.destroy()
+		}
+	}
+	g.offsets = alloc_buf[int](n + 1)!
+	if n_arcs > 0 {
+		g.neighbors = alloc_buf[int](n_arcs)!
+		g.weights = alloc_buf[f64](n_arcs)!
+		g.labels = alloc_buf[u32](n_arcs)!
+	}
+	ok = true
+	return g
+}
+
+fn zero_int_buf(buf memory.Buffer[int]) ! {
+	mut b := buf
+	b.fill(0)!
+}
+
+fn fill_csr_buffers(offsets_arg memory.Buffer[int], neighbors_arg memory.Buffer[int], weights_arg memory.Buffer[f64], labels_arg memory.Buffer[u32], n int, off_tmp []int, arcs []Edge) ! {
+	mut offsets := offsets_arg
+	mut neighbors := neighbors_arg
+	mut weights := weights_arg
+	mut labels := labels_arg
+	for i := 0; i <= n; i++ {
+		offsets.set(i, off_tmp[i])!
+	}
+	for idx, e in arcs {
+		neighbors.set(idx, e.dst)!
+		weights.set(idx, e.weight)!
+		labels.set(idx, e.label)!
 	}
 }
 
@@ -230,7 +413,103 @@ pub fn (b &GraphBuilder) build() !CsrGraph {
 	if !b.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized graph builder')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	gid := next_graph_id()!
+	n := b.cfg.node_count
+	if b.count == 0 {
+		g := alloc_csr_graph(gid, b.cfg.directedness, n, 0, 0, false, false)!
+		zero_int_buf(g.offsets)!
+		return g
+	}
+
+	mut staged := []Edge{cap: b.count}
+	defer {
+		unsafe { staged.free() }
+	}
+	for i := 0; i < b.count; i++ {
+		s := b.src_buf.at(i)!
+		d := b.dst_buf.at(i)!
+		w := b.w_buf.at(i)!
+		lbl := b.lbl_buf.at(i)!
+		if b.cfg.directedness == .undirected && s > d {
+			staged << Edge{
+				src:    d
+				dst:    s
+				weight: w
+				label:  lbl
+			}
+		} else {
+			staged << Edge{
+				src:    s
+				dst:    d
+				weight: w
+				label:  lbl
+			}
+		}
+	}
+	staged.sort_with_compare(compare_edges)
+
+	mut logical := []Edge{cap: b.count}
+	defer {
+		unsafe { logical.free() }
+	}
+	for i := 0; i < staged.len; i++ {
+		cur := staged[i]
+		if logical.len > 0 {
+			prev := logical[logical.len - 1]
+			if prev.src == cur.src && prev.dst == cur.dst {
+				if b.cfg.duplicate_policy == .reject {
+					return errors.new_literal(err_duplicate_edge, .conflict, 'duplicate edge rejected by policy')
+				}
+				if b.cfg.duplicate_policy == .keep_min_weight {
+					continue
+				}
+			}
+		}
+		logical << cur
+	}
+
+	arc_cap := checked_arc_cap(logical.len, b.cfg.directedness)!
+	mut arcs := []Edge{cap: arc_cap}
+	defer {
+		unsafe { arcs.free() }
+	}
+	for e in logical {
+		arcs << e
+		if b.cfg.directedness == .undirected && e.src != e.dst {
+			arcs << Edge{
+				src:    e.dst
+				dst:    e.src
+				weight: e.weight
+				label:  e.label
+			}
+		}
+	}
+	n_edges := logical.len
+	arcs.sort_with_compare(compare_edges)
+
+	n_arcs := arcs.len
+	mut off_tmp := []int{len: n + 1, init: 0}
+	defer {
+		unsafe { off_tmp.free() }
+	}
+	mut has_neg := false
+	mut has_loops := false
+	for e in arcs {
+		if e.weight < 0.0 {
+			has_neg = true
+		}
+		if e.src == e.dst {
+			has_loops = true
+		}
+		off_tmp[e.src + 1]++
+	}
+	for i := 1; i <= n; i++ {
+		off_tmp[i] += off_tmp[i - 1]
+	}
+
+	g := alloc_csr_graph(gid, b.cfg.directedness, n, n_edges, n_arcs, has_neg, has_loops)!
+	fill_csr_buffers(g.offsets, g.neighbors, g.weights, g.labels, n, off_tmp, arcs)!
+	return g
 }
 
 // destroy releases all buffers owned by b idempotently.
@@ -313,34 +592,68 @@ pub fn (g &CsrGraph) node(index int) !NodeId {
 	}
 }
 
-// out_degree returns the number of outgoing adjacency entries for `node`.
-pub fn (g &CsrGraph) out_degree(node NodeId) !int {
-	_ = node
+fn (g &CsrGraph) validate_node(node NodeId) !int {
 	if !g.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized graph')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if !node.is_valid() {
+		return errors.new_literal(err_invalid_node, .invalid_input, 'invalid node id')
+	}
+	if node.gid != g.gid {
+		return errors.new_literal(err_cross_graph_node, .conflict, 'node id belongs to a different graph')
+	}
+	if node.idx >= g.n_nodes {
+		return errors.new_literal(err_invalid_node, .invalid_input, 'node index out of bounds')
+	}
+	return node.idx
+}
+
+// out_degree returns the number of outgoing adjacency entries for `node`.
+pub fn (g &CsrGraph) out_degree(node NodeId) !int {
+	idx := g.validate_node(node)!
+	start := g.offsets.at(idx)!
+	end := g.offsets.at(idx + 1)!
+	return end - start
 }
 
 // copy_neighbors_into copies outgoing neighbor indices of `node` into `dst` (canonical
 // `mut dst` first), returning the count written (error-atomic).
 pub fn (g &CsrGraph) copy_neighbors_into(mut dst []int, node NodeId) !int {
-	_ = dst
-	_ = node
-	if !g.is_valid() {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized graph')
+	idx := g.validate_node(node)!
+	start := g.offsets.at(idx)!
+	end := g.offsets.at(idx + 1)!
+	deg := end - start
+	if dst.len < deg {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'destination slice too small for neighbors')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	for i := 0; i < deg; i++ {
+		dst[i] = g.neighbors.at(start + i)!
+	}
+	return deg
 }
 
 // has_edge reports whether an edge `(src -> dst)` exists in g.
 pub fn (g &CsrGraph) has_edge(src NodeId, dst NodeId) !bool {
-	_ = src
-	_ = dst
-	if !g.is_valid() {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized graph')
+	u := g.validate_node(src)!
+	v := g.validate_node(dst)!
+	if !g.has_arc_bufs {
+		return false
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	mut lo := g.offsets.at(u)!
+	mut hi := g.offsets.at(u + 1)! - 1
+	for lo <= hi {
+		mid := lo + (hi - lo) / 2
+		cand := g.neighbors.at(mid)!
+		if cand == v {
+			return true
+		}
+		if cand < v {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return false
 }
 
 // destroy releases all buffers owned by g idempotently.

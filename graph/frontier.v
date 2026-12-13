@@ -29,9 +29,32 @@ mut:
 // new_frontier constructs a bounded Frontier for graphs up to `max_nodes` vertices
 // with fixed FIFO queue capacity `capacity`.
 pub fn new_frontier(max_nodes int, capacity int) !Frontier {
-	_ = max_nodes
-	_ = capacity
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if max_nodes <= 0 || capacity <= 0 {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'max_nodes and capacity must be positive')
+	}
+	mut ring := queue.new_ring[int](capacity) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == queue.err_overflow {
+			return errors.new_literal(err_overflow, .invalid_input, 'frontier capacity overflow')
+		}
+		return errors.new_literal(err_allocation_failed, .unavailable, 'frontier ring allocation failed')
+	}
+	queued := bitset.new_bit_set(max_nodes) or {
+		ring.destroy()
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bitset.err_overflow {
+			return errors.new_literal(err_overflow, .invalid_input, 'frontier bitset overflow')
+		}
+		return errors.new_literal(err_allocation_failed, .unavailable, 'frontier bitset allocation failed')
+	}
+	return Frontier{
+		max_nodes:   max_nodes
+		ring:        ring
+		queued:      queued
+		initialized: true
+	}
 }
 
 // is_valid reports whether f holds a live initialized Frontier.
@@ -74,21 +97,34 @@ pub fn (f &Frontier) contains(node_idx int) bool {
 // push enqueues `node_idx` (no-op if already queued), failing atomically with
 // `err_limit_exceeded` when full or `err_invalid_node` when out of `[0, max_nodes)`.
 pub fn (mut f Frontier) push(node_idx int) ! {
-	_ = node_idx
-	if !f.is_valid() {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized frontier')
+	outcome := f.try_push(node_idx)!
+	if outcome == .full {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'frontier capacity exceeded')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
 }
 
 // try_push attempts to enqueue `node_idx` without failing on full capacity, returning
 // `.enqueued`, `.already_present`, or `.full` (never conflating duplicates with overflow).
 pub fn (mut f Frontier) try_push(node_idx int) !FrontierPushOutcome {
-	_ = node_idx
 	if !f.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized frontier')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if node_idx < 0 || node_idx >= f.max_nodes {
+		return errors.new_literal(err_invalid_node, .invalid_input, 'node index out of bounds')
+	}
+	already := f.queued.test(node_idx)!
+	if already {
+		return .already_present
+	}
+	if f.ring.len() >= f.ring.cap() {
+		return .full
+	}
+	pushed := f.ring.try_push(node_idx)!
+	if !pushed {
+		return .full
+	}
+	f.queued.set(node_idx)!
+	return .enqueued
 }
 
 // pop removes and returns the oldest queued vertex index, or none when empty.
@@ -96,7 +132,9 @@ pub fn (mut f Frontier) pop() ?int {
 	if !f.is_valid() {
 		return none
 	}
-	return none
+	val := f.ring.pop() or { return none }
+	f.queued.clear_bit(val) or { errors.destroy_error(err) }
+	return val
 }
 
 // clear empties the queue and resets all membership bits while retaining capacity.

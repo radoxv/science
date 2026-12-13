@@ -1,6 +1,7 @@
 module sparse
 
 import base.errors
+import math
 import memory
 
 // Preconditioner owns an explicit algebraic preconditioner (Identity, Jacobi,
@@ -28,7 +29,189 @@ pub fn new_preconditioner(a &Csr, cfg PreconditionerConfig) !Preconditioner {
 	if !a.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized csr matrix')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if a.n_rows != a.n_cols {
+		return errors.new_literal(err_invalid_shape, .invalid_input, 'preconditioner requires a square csr matrix')
+	}
+	n := a.n_rows
+	if cfg.kind == .identity {
+		return Preconditioner{
+			cfg:         cfg
+			n:           n
+			min_piv:     1.0
+			has_diag:    false
+			has_factors: false
+			initialized: true
+		}
+	}
+	if !a.has_entries || a.n_nnz == 0 {
+		return errors.new_literal(err_singular_pivot, .invalid_input, 'missing diagonal entry in empty matrix')
+	}
+	if cfg.kind == .jacobi {
+		mut inv_d := alloc_buf[f64](n)!
+		mut ok := false
+		defer {
+			if !ok {
+				inv_d.destroy()
+			}
+		}
+		mut min_piv := 0.0
+		for i := 0; i < n; i++ {
+			start := a.row_ptr.at(i)!
+			end := a.row_ptr.at(i + 1)!
+			pos := find_sorted_int(&a.col_idx, start, end, i)!
+			if pos < 0 {
+				return errors.new_literal(err_singular_pivot, .invalid_input, 'missing diagonal entry for jacobi preconditioner')
+			}
+			d := a.values.at(pos)!
+			if cfg.nan_policy == .reject && !math.is_finite(d) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite diagonal entry under reject policy')
+			}
+			ad := math.abs(d)
+			if ad <= cfg.pivot_tol || math.is_nan(ad) {
+				return errors.new_literal(err_singular_pivot, .invalid_input, 'singular diagonal pivot in jacobi preconditioner')
+			}
+			if i == 0 || ad < min_piv {
+				min_piv = ad
+			}
+			inv := 1.0 / d
+			if cfg.nan_policy == .reject && !math.is_finite(inv) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite inverse diagonal under reject policy')
+			}
+			inv_d.set(i, inv)!
+		}
+		ok = true
+		return Preconditioner{
+			cfg:         cfg
+			n:           n
+			min_piv:     min_piv
+			inv_diag:    inv_d
+			has_diag:    true
+			has_factors: false
+			initialized: true
+		}
+	}
+
+	// Both .ssor and .ilu0 copy the CSR sparsity pattern and track diagonal positions.
+	mut rp := alloc_buf[int](n + 1)!
+	mut ok := false
+	defer {
+		if !ok {
+			rp.destroy()
+		}
+	}
+	mut dp := alloc_buf[int](n)!
+	defer {
+		if !ok {
+			dp.destroy()
+		}
+	}
+	mut ci := alloc_buf[int](a.n_nnz)!
+	defer {
+		if !ok {
+			ci.destroy()
+		}
+	}
+	mut lu := alloc_buf[f64](a.n_nnz)!
+	defer {
+		if !ok {
+			lu.destroy()
+		}
+	}
+	for i := 0; i <= n; i++ {
+		rp.set(i, a.row_ptr.at(i)!)!
+	}
+	for k := 0; k < a.n_nnz; k++ {
+		v := a.values.at(k)!
+		if cfg.nan_policy == .reject && !math.is_finite(v) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite matrix entry under reject policy')
+		}
+		ci.set(k, a.col_idx.at(k)!)!
+		lu.set(k, v)!
+	}
+	mut min_piv := 0.0
+	for i := 0; i < n; i++ {
+		start := rp.at(i)!
+		end := rp.at(i + 1)!
+		pos := find_sorted_int(&ci, start, end, i)!
+		if pos < 0 {
+			return errors.new_literal(err_singular_pivot, .invalid_input, 'missing diagonal entry in preconditioner')
+		}
+		dp.set(i, pos)!
+		d := lu.at(pos)!
+		ad := math.abs(d)
+		if ad <= cfg.pivot_tol || math.is_nan(ad) {
+			return errors.new_literal(err_singular_pivot, .invalid_input, 'singular diagonal pivot in preconditioner')
+		}
+		if i == 0 || ad < min_piv {
+			min_piv = ad
+		}
+	}
+
+	if cfg.kind == .ilu0 {
+		for i := 0; i < n; i++ {
+			row_start := rp.at(i)!
+			row_end := rp.at(i + 1)!
+			d_pos := dp.at(i)!
+			for k_pos := row_start; k_pos < d_pos; k_pos++ {
+				k := ci.at(k_pos)!
+				u_kk := lu.at(dp.at(k)!)!
+				ak := math.abs(u_kk)
+				if ak <= cfg.pivot_tol || math.is_nan(ak) {
+					return errors.new_literal(err_singular_pivot, .invalid_input, 'singular ilu0 pivot')
+				}
+				lik := lu.at(k_pos)! / u_kk
+				if cfg.nan_policy == .reject && !math.is_finite(lik) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite ilu0 multiplier under reject policy')
+				}
+				lu.set(k_pos, lik)!
+				mut p_i := k_pos + 1
+				mut p_k := dp.at(k)! + 1
+				k_row_end := rp.at(k + 1)!
+				for p_i < row_end && p_k < k_row_end {
+					col_i := ci.at(p_i)!
+					col_k := ci.at(p_k)!
+					if col_i == col_k {
+						upd := lu.at(p_i)! - lik * lu.at(p_k)!
+						if cfg.nan_policy == .reject && !math.is_finite(upd) {
+							return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite ilu0 update under reject policy')
+						}
+						lu.set(p_i, upd)!
+						p_i++
+						p_k++
+					} else if col_i < col_k {
+						p_i++
+					} else {
+						p_k++
+					}
+				}
+			}
+			u_ii := lu.at(d_pos)!
+			if cfg.nan_policy == .reject && !math.is_finite(u_ii) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite ilu0 diagonal under reject policy')
+			}
+			ai := math.abs(u_ii)
+			if ai <= cfg.pivot_tol || math.is_nan(ai) {
+				return errors.new_literal(err_singular_pivot, .invalid_input, 'singular ilu0 diagonal pivot')
+			}
+			if i == 0 || ai < min_piv {
+				min_piv = ai
+			}
+		}
+	}
+
+	ok = true
+	return Preconditioner{
+		cfg:         cfg
+		n:           n
+		min_piv:     min_piv
+		row_ptr:     rp
+		col_idx:     ci
+		diag_pos:    dp
+		lu_vals:     lu
+		has_diag:    false
+		has_factors: true
+		initialized: true
+	}
 }
 
 // is_valid reports whether p holds a live initialized Preconditioner.
@@ -53,15 +236,81 @@ pub fn (p &Preconditioner) min_pivot() f64 {
 
 // apply_into solves `M * dst = r` error-atomically under explicit alias_policy.
 pub fn (p &Preconditioner) apply_into(r []f64, mut dst []f64, alias_policy memory.AliasPolicy) ! {
-	_ = r
-	_ = dst
 	if alias_policy == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset alias policy')
 	}
 	if !p.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized preconditioner')
 	}
-	return errors.new_literal(err_stub_not_impl, .unsupported, 'not implemented')
+	if r.len != p.n || dst.len != p.n {
+		return errors.new_literal(err_shape_mismatch, .invalid_input, 'preconditioner vector length mismatch')
+	}
+	check_slice_overlap_f64(r, dst, alias_policy)!
+	validate_finite_slice(r, p.cfg.nan_policy)!
+	mut tmp := []f64{len: p.n, init: 0.0}
+	defer {
+		unsafe { tmp.free() }
+	}
+	match p.cfg.kind {
+		.identity {
+			for i := 0; i < p.n; i++ {
+				tmp[i] = r[i]
+			}
+		}
+		.jacobi {
+			for i := 0; i < p.n; i++ {
+				tmp[i] = r[i] * p.inv_diag.at(i)!
+			}
+		}
+		.ssor {
+			for i := 0; i < p.n; i++ {
+				d_pos := p.diag_pos.at(i)!
+				d_i := p.lu_vals.at(d_pos)!
+				mut sum := 0.0
+				for k := p.row_ptr.at(i)!; k < d_pos; k++ {
+					sum += p.lu_vals.at(k)! * tmp[p.col_idx.at(k)!]
+				}
+				tmp[i] = (p.cfg.omega / d_i) * (r[i] - sum)
+			}
+			scale := 2.0 - p.cfg.omega
+			for i := p.n - 1; i >= 0; i-- {
+				d_pos := p.diag_pos.at(i)!
+				d_i := p.lu_vals.at(d_pos)!
+				row_end := p.row_ptr.at(i + 1)!
+				mut sum := 0.0
+				for k := d_pos + 1; k < row_end; k++ {
+					sum += p.lu_vals.at(k)! * tmp[p.col_idx.at(k)!]
+				}
+				tmp[i] = scale * tmp[i] - (p.cfg.omega / d_i) * sum
+			}
+		}
+		.ilu0 {
+			for i := 0; i < p.n; i++ {
+				d_pos := p.diag_pos.at(i)!
+				mut sum := 0.0
+				for k := p.row_ptr.at(i)!; k < d_pos; k++ {
+					sum += p.lu_vals.at(k)! * tmp[p.col_idx.at(k)!]
+				}
+				tmp[i] = r[i] - sum
+			}
+			for i := p.n - 1; i >= 0; i-- {
+				d_pos := p.diag_pos.at(i)!
+				row_end := p.row_ptr.at(i + 1)!
+				mut sum := 0.0
+				for k := d_pos + 1; k < row_end; k++ {
+					sum += p.lu_vals.at(k)! * tmp[p.col_idx.at(k)!]
+				}
+				tmp[i] = (tmp[i] - sum) / p.lu_vals.at(d_pos)!
+			}
+		}
+		.unset {
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'unset preconditioner kind')
+		}
+	}
+	validate_finite_slice(tmp, p.cfg.nan_policy)!
+	for i := 0; i < p.n; i++ {
+		dst[i] = tmp[i]
+	}
 }
 
 // destroy releases all buffers owned by p idempotently.
