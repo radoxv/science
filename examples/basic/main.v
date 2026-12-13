@@ -67,7 +67,7 @@ fn run() ! {
 	}
 	cost := path.total_cost()!
 	assert cost == 4.0
-	assert science.version == '0.1.0'
+	assert science.version == '0.1.1'
 	println('science basic example: ok')
 }
 

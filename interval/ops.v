@@ -7,26 +7,71 @@ fn norm_zero(x f64) f64 {
 	return if x == 0.0 { 0.0 } else { x }
 }
 
-fn min4(a f64, b f64, c f64, d f64) f64 {
-	mut m := if a < b { a } else { b }
-	if c < m {
-		m = c
+// scalar_bucket orders valid ScalarResult values along the extended real line:
+// 0 = genuine -Inf, 1 = negative finite overflow (< -max_f64), 2 = finite,
+// 3 = positive finite overflow (> +max_f64), 4 = genuine +Inf.
+fn scalar_bucket(r ScalarResult) int {
+	if math.is_inf(r.down, -1) {
+		return if r.overflow { 1 } else { 0 }
 	}
-	if d < m {
-		m = d
+	if math.is_inf(r.up, 1) {
+		return if r.overflow { 3 } else { 4 }
 	}
-	return m
+	return 2
 }
 
-fn max4(a f64, b f64, c f64, d f64) f64 {
-	mut m := if a > b { a } else { b }
-	if c > m {
-		m = c
+fn min2_scalar(a ScalarResult, b ScalarResult) ScalarResult {
+	if math.is_nan(a.down) {
+		return b
 	}
-	if d > m {
-		m = d
+	if math.is_nan(b.down) {
+		return a
 	}
-	return m
+	ba := scalar_bucket(a)
+	bb := scalar_bucket(b)
+	if ba < bb {
+		return a
+	}
+	if bb < ba {
+		return b
+	}
+	return ScalarResult{
+		down:     if a.down < b.down { a.down } else { b.down }
+		up:       if a.up < b.up { a.up } else { b.up }
+		rn:       if a.rn < b.rn { a.rn } else { b.rn }
+		overflow: a.overflow
+	}
+}
+
+fn max2_scalar(a ScalarResult, b ScalarResult) ScalarResult {
+	if math.is_nan(a.down) {
+		return b
+	}
+	if math.is_nan(b.down) {
+		return a
+	}
+	ba := scalar_bucket(a)
+	bb := scalar_bucket(b)
+	if ba > bb {
+		return a
+	}
+	if bb > ba {
+		return b
+	}
+	return ScalarResult{
+		down:     if a.down > b.down { a.down } else { b.down }
+		up:       if a.up > b.up { a.up } else { b.up }
+		rn:       if a.rn > b.rn { a.rn } else { b.rn }
+		overflow: a.overflow
+	}
+}
+
+fn min4_scalar(a ScalarResult, b ScalarResult, c ScalarResult, d ScalarResult) ScalarResult {
+	return min2_scalar(min2_scalar(a, b), min2_scalar(c, d))
+}
+
+fn max4_scalar(a ScalarResult, b ScalarResult, c ScalarResult, d ScalarResult) ScalarResult {
+	return max2_scalar(max2_scalar(a, b), max2_scalar(c, d))
 }
 
 fn make_empty_bound(policy IntervalPolicy, ovf bool, div_zero bool) Bound {
@@ -40,17 +85,18 @@ fn make_empty_bound(policy IntervalPolicy, ovf bool, div_zero bool) Bound {
 	}
 }
 
-fn make_bound_from_endpoints(lo_down f64, hi_up f64, lo_up f64, hi_down f64, lo_rn f64, hi_rn f64, was_inf bool, div_zero bool, policy IntervalPolicy) !Bound {
-	finite_ovf := !was_inf && (!math.is_finite(lo_down) || !math.is_finite(hi_up))
+fn make_bound_from_scalar(lo ScalarResult, hi ScalarResult, inputs_bounded bool, div_zero bool, policy IntervalPolicy) !Bound {
+	finite_ovf := lo.overflow || hi.overflow
 	if finite_ovf && policy.overflow_policy == .reject {
 		return errors.new_literal(err_overflow, .invalid_input, 'interval operation overflowed finite f64 range')
 	}
+	max_f := math.f64_from_bits(max_f64_bits)
 	match policy.rounding {
 		.outward {
-			iv := new_extended(lo_down, hi_up)!
+			iv := new_extended(lo.down, hi.up)!
 			stat := if finite_ovf {
 				EnclosureStatus.overflow_extended
-			} else if !was_inf && lo_down == lo_up && hi_down == hi_up {
+			} else if inputs_bounded && lo.down == lo.up && hi.down == hi.up {
 				EnclosureStatus.exact
 			} else {
 				EnclosureStatus.enclosed
@@ -65,7 +111,9 @@ fn make_bound_from_endpoints(lo_down f64, hi_up f64, lo_up f64, hi_down f64, lo_
 			}
 		}
 		.nearest {
-			iv := new_extended(lo_rn, hi_rn)!
+			lo_val := if math.is_inf(lo.rn, 1) { max_f } else { lo.rn }
+			hi_val := if math.is_inf(hi.rn, -1) { -max_f } else { hi.rn }
+			iv := new_extended(lo_val, hi_val)!
 			return Bound{
 				val:      iv
 				round:    .nearest
@@ -76,10 +124,10 @@ fn make_bound_from_endpoints(lo_down f64, hi_up f64, lo_up f64, hi_down f64, lo_
 			}
 		}
 		.inward {
-			if lo_up > hi_down {
+			if lo.up > hi.down || math.is_inf(lo.up, 1) || math.is_inf(hi.down, -1) {
 				return make_empty_bound(policy, finite_ovf, div_zero)
 			}
-			iv := new_extended(lo_up, hi_down)!
+			iv := new_extended(lo.up, hi.down)!
 			return Bound{
 				val:      iv
 				round:    .inward
@@ -95,25 +143,11 @@ fn make_bound_from_endpoints(lo_down f64, hi_up f64, lo_up f64, hi_down f64, lo_
 	}
 }
 
-fn iv_mul_down(x f64, y f64) f64 {
+fn iv_mul_rounded(x f64, y f64) ScalarResult {
 	if x == 0.0 || y == 0.0 {
-		return 0.0
+		return ScalarResult{}
 	}
-	return mul_down(x, y)
-}
-
-fn iv_mul_up(x f64, y f64) f64 {
-	if x == 0.0 || y == 0.0 {
-		return 0.0
-	}
-	return mul_up(x, y)
-}
-
-fn iv_mul_rn(x f64, y f64) f64 {
-	if x == 0.0 || y == 0.0 {
-		return 0.0
-	}
-	return norm_zero(x * y)
+	return mul_rounded(x, y)
 }
 
 // from_mid_rad constructs a verified Bound enclosing `[mid - rad, mid + rad]` (`rad >= 0`).
@@ -123,14 +157,9 @@ pub fn from_mid_rad(mid f64, rad f64, policy IntervalPolicy) !Bound {
 	if !math.is_finite(mid) || !math.is_finite(rad) || rad < 0.0 {
 		return errors.new_literal(err_invalid_bounds, .invalid_input, 'mid and rad must be finite with rad >= 0')
 	}
-	lo_down := sub_down(mid, rad)
-	hi_up := add_up(mid, rad)
-	lo_up := sub_up(mid, rad)
-	hi_down := add_down(mid, rad)
-	lo_rn := norm_zero(mid - rad)
-	hi_rn := norm_zero(mid + rad)
-	return make_bound_from_endpoints(lo_down, hi_up, lo_up, hi_down, lo_rn, hi_rn, false,
-		false, policy)
+	lo := sub_rounded(mid, rad)
+	hi := add_rounded(mid, rad)
+	return make_bound_from_scalar(lo, hi, true, false, policy)
 }
 
 // midpoint returns a finite midpoint guaranteed to satisfy `iv.contains(m)` for every
@@ -296,15 +325,9 @@ pub fn add(a Interval, b Interval, policy IntervalPolicy) !Bound {
 	if a.is_empty() || b.is_empty() {
 		return make_empty_bound(policy, false, false)
 	}
-	was_inf := !a.is_bounded() || !b.is_bounded()
-	lo_down := add_down(a.lo_val, b.lo_val)
-	hi_up := add_up(a.hi_val, b.hi_val)
-	lo_up := add_up(a.lo_val, b.lo_val)
-	hi_down := add_down(a.hi_val, b.hi_val)
-	lo_rn := norm_zero(a.lo_val + b.lo_val)
-	hi_rn := norm_zero(a.hi_val + b.hi_val)
-	return make_bound_from_endpoints(lo_down, hi_up, lo_up, hi_down, lo_rn, hi_rn, was_inf,
-		false, policy)
+	lo := add_rounded(a.lo_val, b.lo_val)
+	hi := add_rounded(a.hi_val, b.hi_val)
+	return make_bound_from_scalar(lo, hi, a.is_bounded() && b.is_bounded(), false, policy)
 }
 
 // sub computes `a - b` under explicit policy.
@@ -316,15 +339,9 @@ pub fn sub(a Interval, b Interval, policy IntervalPolicy) !Bound {
 	if a.is_empty() || b.is_empty() {
 		return make_empty_bound(policy, false, false)
 	}
-	was_inf := !a.is_bounded() || !b.is_bounded()
-	lo_down := sub_down(a.lo_val, b.hi_val)
-	hi_up := sub_up(a.hi_val, b.lo_val)
-	lo_up := sub_up(a.lo_val, b.hi_val)
-	hi_down := sub_down(a.hi_val, b.lo_val)
-	lo_rn := norm_zero(a.lo_val - b.hi_val)
-	hi_rn := norm_zero(a.hi_val - b.lo_val)
-	return make_bound_from_endpoints(lo_down, hi_up, lo_up, hi_down, lo_rn, hi_rn, was_inf,
-		false, policy)
+	lo := sub_rounded(a.lo_val, b.hi_val)
+	hi := sub_rounded(a.hi_val, b.lo_val)
+	return make_bound_from_scalar(lo, hi, a.is_bounded() && b.is_bounded(), false, policy)
 }
 
 // mul computes `a * b` across all sign quadrants under explicit policy
@@ -338,67 +355,86 @@ pub fn mul(a Interval, b Interval, policy IntervalPolicy) !Bound {
 		return make_empty_bound(policy, false, false)
 	}
 	if (a.lo_val == 0.0 && a.hi_val == 0.0) || (b.lo_val == 0.0 && b.hi_val == 0.0) {
-		return make_bound_from_endpoints(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, policy)
+		z := ScalarResult{}
+		return make_bound_from_scalar(z, z, true, false, policy)
 	}
-	was_inf := !a.is_bounded() || !b.is_bounded()
-	lo_down := min4(iv_mul_down(a.lo_val, b.lo_val), iv_mul_down(a.lo_val, b.hi_val),
-		iv_mul_down(a.hi_val, b.lo_val), iv_mul_down(a.hi_val, b.hi_val))
-	hi_up := max4(iv_mul_up(a.lo_val, b.lo_val), iv_mul_up(a.lo_val, b.hi_val),
-		iv_mul_up(a.hi_val, b.lo_val), iv_mul_up(a.hi_val, b.hi_val))
-	lo_up := min4(iv_mul_up(a.lo_val, b.lo_val), iv_mul_up(a.lo_val, b.hi_val),
-		iv_mul_up(a.hi_val, b.lo_val), iv_mul_up(a.hi_val, b.hi_val))
-	hi_down := max4(iv_mul_down(a.lo_val, b.lo_val), iv_mul_down(a.lo_val, b.hi_val),
-		iv_mul_down(a.hi_val, b.lo_val), iv_mul_down(a.hi_val, b.hi_val))
-	lo_rn := min4(iv_mul_rn(a.lo_val, b.lo_val), iv_mul_rn(a.lo_val, b.hi_val),
-		iv_mul_rn(a.hi_val, b.lo_val), iv_mul_rn(a.hi_val, b.hi_val))
-	hi_rn := max4(iv_mul_rn(a.lo_val, b.lo_val), iv_mul_rn(a.lo_val, b.hi_val),
-		iv_mul_rn(a.hi_val, b.lo_val), iv_mul_rn(a.hi_val, b.hi_val))
-	return make_bound_from_endpoints(lo_down, hi_up, lo_up, hi_down, lo_rn, hi_rn, was_inf,
-		false, policy)
+	c0 := iv_mul_rounded(a.lo_val, b.lo_val)
+	c1 := iv_mul_rounded(a.lo_val, b.hi_val)
+	c2 := iv_mul_rounded(a.hi_val, b.lo_val)
+	c3 := iv_mul_rounded(a.hi_val, b.hi_val)
+	lo := min4_scalar(c0, c1, c2, c3)
+	hi := max4_scalar(c0, c1, c2, c3)
+	return make_bound_from_scalar(lo, hi, a.is_bounded() && b.is_bounded(), false, policy)
 }
 
-fn scalar_div_lo(num f64, den f64, was_inf bool, policy IntervalPolicy) !(f64, bool) {
-	q_down := div_down(num, den)
-	q_up := div_up(num, den)
-	q_rn := norm_zero(num / den)
-	finite_ovf := !was_inf && (!math.is_finite(q_down) || !math.is_finite(q_up))
-	if finite_ovf && policy.overflow_policy == .reject {
-		return errors.new_literal(err_overflow, .invalid_input, 'division overflowed finite f64 range')
+fn ray_upper_from_scalar(q ScalarResult, policy IntervalPolicy) !(Interval, bool) {
+	if q.overflow && policy.overflow_policy == .reject {
+		return errors.new_literal(err_overflow, .invalid_input, 'interval operation overflowed finite f64 range')
 	}
-	res := match policy.rounding {
-		.outward { q_down }
-		.nearest { q_rn }
-		.inward { q_up }
+	max_f := math.f64_from_bits(max_f64_bits)
+	match policy.rounding {
+		.outward {
+			iv := new_extended(q.down, math.inf(1))!
+			return iv, q.overflow
+		}
+		.nearest {
+			q_lo := if math.is_inf(q.rn, 1) { max_f } else { q.rn }
+			iv := new_extended(q_lo, math.inf(1))!
+			return iv, q.overflow
+		}
+		.inward {
+			if math.is_inf(q.up, 1) {
+				return empty(), q.overflow
+			}
+			iv := new_extended(q.up, math.inf(1))!
+			return iv, q.overflow
+		}
 		.unset {
 			return errors.new_literal(err_invalid_policy, .invalid_input, 'unset rounding mode')
 		}
 	}
-	return res, finite_ovf
 }
 
-fn scalar_div_hi(num f64, den f64, was_inf bool, policy IntervalPolicy) !(f64, bool) {
-	q_down := div_down(num, den)
-	q_up := div_up(num, den)
-	q_rn := norm_zero(num / den)
-	finite_ovf := !was_inf && (!math.is_finite(q_down) || !math.is_finite(q_up))
-	if finite_ovf && policy.overflow_policy == .reject {
-		return errors.new_literal(err_overflow, .invalid_input, 'division overflowed finite f64 range')
+fn ray_lower_from_scalar(q ScalarResult, policy IntervalPolicy) !(Interval, bool) {
+	if q.overflow && policy.overflow_policy == .reject {
+		return errors.new_literal(err_overflow, .invalid_input, 'interval operation overflowed finite f64 range')
 	}
-	res := match policy.rounding {
-		.outward { q_up }
-		.nearest { q_rn }
-		.inward { q_down }
+	max_f := math.f64_from_bits(max_f64_bits)
+	match policy.rounding {
+		.outward {
+			iv := new_extended(math.inf(-1), q.up)!
+			return iv, q.overflow
+		}
+		.nearest {
+			q_hi := if math.is_inf(q.rn, -1) { -max_f } else { q.rn }
+			iv := new_extended(math.inf(-1), q_hi)!
+			return iv, q.overflow
+		}
+		.inward {
+			if math.is_inf(q.down, -1) {
+				return empty(), q.overflow
+			}
+			iv := new_extended(math.inf(-1), q.down)!
+			return iv, q.overflow
+		}
 		.unset {
 			return errors.new_literal(err_invalid_policy, .invalid_input, 'unset rounding mode')
 		}
 	}
-	return res, finite_ovf
 }
 
-fn status_for_unsplit(was_inf bool, finite_ovf bool, lo_val f64, hi_val f64, policy IntervalPolicy) EnclosureStatus {
-	_ = was_inf
-	_ = lo_val
-	_ = hi_val
+fn scalar_div_ray_upper(num f64, den f64, policy IntervalPolicy) !(Interval, bool) {
+	return ray_upper_from_scalar(div_rounded(num, den), policy)
+}
+
+fn scalar_div_ray_lower(num f64, den f64, policy IntervalPolicy) !(Interval, bool) {
+	return ray_lower_from_scalar(div_rounded(num, den), policy)
+}
+
+fn status_for_div_zero_ray(iv Interval, finite_ovf bool, policy IntervalPolicy) EnclosureStatus {
+	if iv.is_empty() {
+		return .empty_domain
+	}
 	if policy.rounding != .outward {
 		return .non_enclosing
 	}
@@ -415,7 +451,7 @@ pub fn div(a Interval, b Interval, policy IntervalPolicy) !Bound {
 	sb := div_split(a, b, policy)!
 	if sb.is_split() {
 		stat := if policy.rounding == .outward {
-			EnclosureStatus.enclosed
+			if sb.ovf { EnclosureStatus.overflow_extended } else { EnclosureStatus.enclosed }
 		} else {
 			EnclosureStatus.non_enclosing
 		}
@@ -436,34 +472,6 @@ pub fn div(a Interval, b Interval, policy IntervalPolicy) !Bound {
 		div_zero: sb.div_zero
 		valid:    true
 	}
-}
-
-fn min2_ignore_nan(a f64, b f64) f64 {
-	if math.is_nan(a) {
-		return b
-	}
-	if math.is_nan(b) {
-		return a
-	}
-	return if a < b { a } else { b }
-}
-
-fn max2_ignore_nan(a f64, b f64) f64 {
-	if math.is_nan(a) {
-		return b
-	}
-	if math.is_nan(b) {
-		return a
-	}
-	return if a > b { a } else { b }
-}
-
-fn min4_ignore_nan(a f64, b f64, c f64, d f64) f64 {
-	return min2_ignore_nan(min2_ignore_nan(a, b), min2_ignore_nan(c, d))
-}
-
-fn max4_ignore_nan(a f64, b f64, c f64, d f64) f64 {
-	return max2_ignore_nan(max2_ignore_nan(a, b), max2_ignore_nan(c, d))
 }
 
 // div_split computes IEEE-1788 extended division returning a verified `SplitBound`:
@@ -517,30 +525,27 @@ pub fn div_split(a Interval, b Interval, policy IntervalPolicy) !SplitBound {
 				valid:     true
 			}
 		}
-		was_inf := !a.is_bounded() || !b.is_bounded()
 		if b.lo_val == 0.0 {
 			if a.lo_val > 0.0 {
-				q_lo, ovf := scalar_div_lo(a.lo_val, b.hi_val, was_inf, policy)!
-				iv := new_extended(q_lo, math.inf(1))!
+				iv, ovf := scalar_div_ray_upper(a.lo_val, b.hi_val, policy)!
 				return SplitBound{
 					first_iv:  iv
 					second_iv: empty()
 					split:     false
 					round:     policy.rounding
-					stat:      status_for_unsplit(was_inf, ovf, q_lo, math.inf(1), policy)
+					stat:      status_for_div_zero_ray(iv, ovf, policy)
 					ovf:       ovf
 					div_zero:  true
 					valid:     true
 				}
 			} else {
-				q_hi, ovf := scalar_div_hi(a.hi_val, b.hi_val, was_inf, policy)!
-				iv := new_extended(math.inf(-1), q_hi)!
+				iv, ovf := scalar_div_ray_lower(a.hi_val, b.hi_val, policy)!
 				return SplitBound{
 					first_iv:  iv
 					second_iv: empty()
 					split:     false
 					round:     policy.rounding
-					stat:      status_for_unsplit(was_inf, ovf, math.inf(-1), q_hi, policy)
+					stat:      status_for_div_zero_ray(iv, ovf, policy)
 					ovf:       ovf
 					div_zero:  true
 					valid:     true
@@ -549,86 +554,111 @@ pub fn div_split(a Interval, b Interval, policy IntervalPolicy) !SplitBound {
 		}
 		if b.hi_val == 0.0 {
 			if a.lo_val > 0.0 {
-				q_hi, ovf := scalar_div_hi(a.lo_val, b.lo_val, was_inf, policy)!
-				iv := new_extended(math.inf(-1), q_hi)!
+				iv, ovf := scalar_div_ray_lower(a.lo_val, b.lo_val, policy)!
 				return SplitBound{
 					first_iv:  iv
 					second_iv: empty()
 					split:     false
 					round:     policy.rounding
-					stat:      status_for_unsplit(was_inf, ovf, math.inf(-1), q_hi, policy)
+					stat:      status_for_div_zero_ray(iv, ovf, policy)
 					ovf:       ovf
 					div_zero:  true
 					valid:     true
 				}
 			} else {
-				q_lo, ovf := scalar_div_lo(a.hi_val, b.lo_val, was_inf, policy)!
-				iv := new_extended(q_lo, math.inf(1))!
+				iv, ovf := scalar_div_ray_upper(a.hi_val, b.lo_val, policy)!
 				return SplitBound{
 					first_iv:  iv
 					second_iv: empty()
 					split:     false
 					round:     policy.rounding
-					stat:      status_for_unsplit(was_inf, ovf, q_lo, math.inf(1), policy)
+					stat:      status_for_div_zero_ray(iv, ovf, policy)
 					ovf:       ovf
 					div_zero:  true
 					valid:     true
 				}
 			}
 		}
-		if a.lo_val > 0.0 {
-			q_hi, ovf1 := scalar_div_hi(a.lo_val, b.lo_val, was_inf, policy)!
-			q_lo, ovf2 := scalar_div_lo(a.lo_val, b.hi_val, was_inf, policy)!
-			iv1 := new_extended(math.inf(-1), q_hi)!
-			iv2 := new_extended(q_lo, math.inf(1))!
-			ovf := ovf1 || ovf2
-			stat := status_for_unsplit(was_inf, ovf, q_lo, q_hi, policy)
-			return SplitBound{
-				first_iv:  iv1
-				second_iv: iv2
-				split:     true
-				round:     policy.rounding
-				stat:      stat
-				ovf:       ovf
-				div_zero:  true
-				valid:     true
-			}
+		iv1, ovf1 := if a.lo_val > 0.0 {
+			scalar_div_ray_lower(a.lo_val, b.lo_val, policy)!
 		} else {
-			q_hi, ovf1 := scalar_div_hi(a.hi_val, b.hi_val, was_inf, policy)!
-			q_lo, ovf2 := scalar_div_lo(a.hi_val, b.lo_val, was_inf, policy)!
-			iv1 := new_extended(math.inf(-1), q_hi)!
-			iv2 := new_extended(q_lo, math.inf(1))!
-			ovf := ovf1 || ovf2
-			stat := status_for_unsplit(was_inf, ovf, q_lo, q_hi, policy)
+			scalar_div_ray_lower(a.hi_val, b.hi_val, policy)!
+		}
+		iv2, ovf2 := if a.lo_val > 0.0 {
+			scalar_div_ray_upper(a.lo_val, b.hi_val, policy)!
+		} else {
+			scalar_div_ray_upper(a.hi_val, b.lo_val, policy)!
+		}
+		ovf := ovf1 || ovf2
+		if iv1.is_empty() && iv2.is_empty() {
 			return SplitBound{
-				first_iv:  iv1
-				second_iv: iv2
-				split:     true
+				first_iv:  empty()
+				second_iv: empty()
+				split:     false
 				round:     policy.rounding
-				stat:      stat
+				stat:      .empty_domain
 				ovf:       ovf
 				div_zero:  true
 				valid:     true
 			}
 		}
+		if iv1.is_empty() {
+			return SplitBound{
+				first_iv:  iv2
+				second_iv: empty()
+				split:     false
+				round:     policy.rounding
+				stat:      status_for_div_zero_ray(iv2, ovf, policy)
+				ovf:       ovf
+				div_zero:  true
+				valid:     true
+			}
+		}
+		if iv2.is_empty() {
+			return SplitBound{
+				first_iv:  iv1
+				second_iv: empty()
+				split:     false
+				round:     policy.rounding
+				stat:      status_for_div_zero_ray(iv1, ovf, policy)
+				ovf:       ovf
+				div_zero:  true
+				valid:     true
+			}
+		}
+		if iv1.overlaps(iv2) {
+			return SplitBound{
+				first_iv:  entire()
+				second_iv: empty()
+				split:     false
+				round:     policy.rounding
+				stat:      status_for_div_zero_ray(entire(), ovf, policy)
+				ovf:       ovf
+				div_zero:  true
+				valid:     true
+			}
+		}
+		stat := status_for_div_zero_ray(iv1, ovf, policy)
+		return SplitBound{
+			first_iv:  iv1
+			second_iv: iv2
+			split:     true
+			round:     policy.rounding
+			stat:      stat
+			ovf:       ovf
+			div_zero:  true
+			valid:     true
+		}
 	}
 
-	was_inf := !a.is_bounded() || !b.is_bounded()
-	lo_down := min4_ignore_nan(div_down(a.lo_val, b.lo_val), div_down(a.lo_val, b.hi_val),
-		div_down(a.hi_val, b.lo_val), div_down(a.hi_val, b.hi_val))
-	hi_up := max4_ignore_nan(div_up(a.lo_val, b.lo_val), div_up(a.lo_val, b.hi_val),
-		div_up(a.hi_val, b.lo_val), div_up(a.hi_val, b.hi_val))
-	lo_up := min4_ignore_nan(div_up(a.lo_val, b.lo_val), div_up(a.lo_val, b.hi_val),
-		div_up(a.hi_val, b.lo_val), div_up(a.hi_val, b.hi_val))
-	hi_down := max4_ignore_nan(div_down(a.lo_val, b.lo_val), div_down(a.lo_val, b.hi_val),
-		div_down(a.hi_val, b.lo_val), div_down(a.hi_val, b.hi_val))
-	lo_rn := min4_ignore_nan(norm_zero(a.lo_val / b.lo_val), norm_zero(a.lo_val / b.hi_val),
-		norm_zero(a.hi_val / b.lo_val), norm_zero(a.hi_val / b.hi_val))
-	hi_rn := max4_ignore_nan(norm_zero(a.lo_val / b.lo_val), norm_zero(a.lo_val / b.hi_val),
-		norm_zero(a.hi_val / b.lo_val), norm_zero(a.hi_val / b.hi_val))
+	c0 := div_rounded(a.lo_val, b.lo_val)
+	c1 := div_rounded(a.lo_val, b.hi_val)
+	c2 := div_rounded(a.hi_val, b.lo_val)
+	c3 := div_rounded(a.hi_val, b.hi_val)
+	lo := min4_scalar(c0, c1, c2, c3)
+	hi := max4_scalar(c0, c1, c2, c3)
 
-	bnd := make_bound_from_endpoints(lo_down, hi_up, lo_up, hi_down, lo_rn, hi_rn, was_inf,
-		false, policy)!
+	bnd := make_bound_from_scalar(lo, hi, a.is_bounded() && b.is_bounded(), false, policy)!
 	return SplitBound{
 		first_iv:  bnd.val
 		second_iv: empty()
@@ -650,7 +680,6 @@ pub fn square(a Interval, policy IntervalPolicy) !Bound {
 	if a.is_empty() {
 		return make_empty_bound(policy, false, false)
 	}
-	was_inf := !a.is_bounded()
 	mut lo_src := 0.0
 	mut hi_src := 0.0
 	if a.contains_zero() {
@@ -665,14 +694,9 @@ pub fn square(a Interval, policy IntervalPolicy) !Bound {
 		lo_src = -a.hi_val
 		hi_src = -a.lo_val
 	}
-	lo_down := mul_down(lo_src, lo_src)
-	hi_up := mul_up(hi_src, hi_src)
-	lo_up := mul_up(lo_src, lo_src)
-	hi_down := mul_down(hi_src, hi_src)
-	lo_rn := norm_zero(lo_src * lo_src)
-	hi_rn := norm_zero(hi_src * hi_src)
-	return make_bound_from_endpoints(lo_down, hi_up, lo_up, hi_down, lo_rn, hi_rn, was_inf,
-		false, policy)
+	lo := mul_rounded(lo_src, lo_src)
+	hi := mul_rounded(hi_src, hi_src)
+	return make_bound_from_scalar(lo, hi, a.is_bounded(), false, policy)
 }
 
 // sqrt computes the enclosure of `{ sqrt(x) : x in a }`, failing closed with `err_domain_error`
@@ -688,123 +712,55 @@ pub fn sqrt(a Interval, policy IntervalPolicy) !Bound {
 	if a.lo_val < 0.0 {
 		return errors.new_literal(err_domain_error, .invalid_input, 'sqrt domain contains negative values')
 	}
-	was_inf := !a.is_bounded()
-	lo_down := sqrt_down(a.lo_val)
-	hi_up := sqrt_up(a.hi_val)
-	lo_up := sqrt_up(a.lo_val)
-	hi_down := sqrt_down(a.hi_val)
-	lo_rn := norm_zero(math.sqrt(a.lo_val))
-	hi_rn := norm_zero(math.sqrt(a.hi_val))
-	return make_bound_from_endpoints(lo_down, hi_up, lo_up, hi_down, lo_rn, hi_rn, was_inf,
-		false, policy)
+	lo := sqrt_rounded(a.lo_val)
+	hi := sqrt_rounded(a.hi_val)
+	return make_bound_from_scalar(lo, hi, a.is_bounded(), false, policy)
 }
 
-fn pow_pos_down(x f64, n u64) f64 {
-	if n == 0 {
-		return 1.0
+fn negate_scalar(r ScalarResult) ScalarResult {
+	return ScalarResult{
+		down:     norm_zero(-r.up)
+		up:       norm_zero(-r.down)
+		rn:       norm_zero(-r.rn)
+		overflow: r.overflow
 	}
-	if x == 0.0 {
-		return 0.0
-	}
-	mut res := 1.0
-	mut base := x
-	mut exp := n
-	for exp > 0 {
-		if (exp & 1) != 0 {
-			res = mul_down(res, base)
-		}
-		exp >>= 1
-		if exp > 0 {
-			base = mul_down(base, base)
-		}
-	}
-	return res
 }
 
-fn pow_pos_up(x f64, n u64) f64 {
-	if n == 0 {
-		return 1.0
-	}
-	if x == 0.0 {
-		return 0.0
-	}
-	mut res := 1.0
-	mut base := x
-	mut exp := n
-	for exp > 0 {
-		if (exp & 1) != 0 {
-			res = mul_up(res, base)
-		}
-		exp >>= 1
-		if exp > 0 {
-			base = mul_up(base, base)
-		}
-	}
-	return res
-}
-
-fn pow_pos_rn(x f64, n u64) f64 {
-	if n == 0 {
-		return 1.0
-	}
-	if x == 0.0 {
-		return 0.0
-	}
-	mut res := 1.0
-	mut base := x
-	mut exp := n
-	for exp > 0 {
-		if (exp & 1) != 0 {
-			res = norm_zero(res * base)
-		}
-		exp >>= 1
-		if exp > 0 {
-			base = norm_zero(base * base)
-		}
-	}
-	return res
-}
-
-fn pow_signed_down(x f64, n u64) f64 {
+fn pow_signed_rounded(x f64, n u64) ScalarResult {
 	if x >= 0.0 {
-		return pow_pos_down(x, n)
+		return pow_pos_rounded(x, n)
 	}
 	if (n & 1) == 0 {
-		return pow_pos_down(-x, n)
+		return pow_pos_rounded(-x, n)
 	}
-	return -pow_pos_up(-x, n)
-}
-
-fn pow_signed_up(x f64, n u64) f64 {
-	if x >= 0.0 {
-		return pow_pos_up(x, n)
-	}
-	if (n & 1) == 0 {
-		return pow_pos_up(-x, n)
-	}
-	return -pow_pos_down(-x, n)
-}
-
-fn pow_signed_rn(x f64, n u64) f64 {
-	if x >= 0.0 {
-		return pow_pos_rn(x, n)
-	}
-	if (n & 1) == 0 {
-		return pow_pos_rn(-x, n)
-	}
-	return -pow_pos_rn(-x, n)
+	return negate_scalar(pow_pos_rounded(-x, n))
 }
 
 fn pow_uint(a Interval, exp_mag u64, policy IntervalPolicy) !Bound {
+	if a.is_empty() {
+		return make_empty_bound(policy, false, false)
+	}
 	if exp_mag == 0 {
-		return make_bound_from_endpoints(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, false, false,
-			policy)
+		one := ScalarResult{
+			down: 1.0
+			up:   1.0
+			rn:   1.0
+		}
+		return make_bound_from_scalar(one, one, true, false, policy)
 	}
 	if exp_mag == 1 {
-		return make_bound_from_endpoints(a.lo_val, a.hi_val, a.lo_val, a.hi_val, a.lo_val,
-			a.hi_val, !a.is_bounded(), false, policy)
+		lo := ScalarResult{
+			down: a.lo_val
+			up:   a.lo_val
+			rn:   a.lo_val
+		}
+		hi := ScalarResult{
+			down: a.hi_val
+			up:   a.hi_val
+			rn:   a.hi_val
+		}
+		return make_bound_from_scalar(lo, hi, a.is_bounded(), false, policy)
 	}
-	was_inf := !a.is_bounded()
 	if (exp_mag & 1) == 0 {
 		mut lo_src := 0.0
 		mut hi_src := 0.0
@@ -820,23 +776,110 @@ fn pow_uint(a Interval, exp_mag u64, policy IntervalPolicy) !Bound {
 			lo_src = -a.hi_val
 			hi_src = -a.lo_val
 		}
-		lo_down := pow_pos_down(lo_src, exp_mag)
-		hi_up := pow_pos_up(hi_src, exp_mag)
-		lo_up := pow_pos_up(lo_src, exp_mag)
-		hi_down := pow_pos_down(hi_src, exp_mag)
-		lo_rn := pow_pos_rn(lo_src, exp_mag)
-		hi_rn := pow_pos_rn(hi_src, exp_mag)
-		return make_bound_from_endpoints(lo_down, hi_up, lo_up, hi_down, lo_rn, hi_rn,
-			was_inf, false, policy)
+		lo := pow_pos_rounded(lo_src, exp_mag)
+		hi := pow_pos_rounded(hi_src, exp_mag)
+		return make_bound_from_scalar(lo, hi, a.is_bounded(), false, policy)
 	}
-	lo_down := pow_signed_down(a.lo_val, exp_mag)
-	hi_up := pow_signed_up(a.hi_val, exp_mag)
-	lo_up := pow_signed_up(a.lo_val, exp_mag)
-	hi_down := pow_signed_down(a.hi_val, exp_mag)
-	lo_rn := pow_signed_rn(a.lo_val, exp_mag)
-	hi_rn := pow_signed_rn(a.hi_val, exp_mag)
-	return make_bound_from_endpoints(lo_down, hi_up, lo_up, hi_down, lo_rn, hi_rn, was_inf,
-		false, policy)
+	lo := pow_signed_rounded(a.lo_val, exp_mag)
+	hi := pow_signed_rounded(a.hi_val, exp_mag)
+	return make_bound_from_scalar(lo, hi, a.is_bounded(), false, policy)
+}
+
+fn scalar_pos_inf() ScalarResult {
+	return ScalarResult{
+		down: math.inf(1)
+		up:   math.inf(1)
+		rn:   math.inf(1)
+	}
+}
+
+fn scalar_neg_inf() ScalarResult {
+	return ScalarResult{
+		down: math.inf(-1)
+		up:   math.inf(-1)
+		rn:   math.inf(-1)
+	}
+}
+
+fn pow_neg_uint(a Interval, exp_mag u64, policy IntervalPolicy) !Bound {
+	if a.contains_zero() {
+		if policy.div_zero_policy == .reject {
+			return errors.new_literal(err_division_by_zero, .invalid_input, 'negative power of interval containing zero')
+		}
+		if a.lo_val == 0.0 && a.hi_val == 0.0 {
+			return make_empty_bound(policy, false, true)
+		}
+		if (exp_mag & 1) == 0 {
+			abs_lo := math.abs(a.lo_val)
+			abs_hi := math.abs(a.hi_val)
+			max_abs := if abs_lo > abs_hi { abs_lo } else { abs_hi }
+			lo := pow_neg_pos_rounded(max_abs, exp_mag)
+			return make_bound_from_scalar(lo, scalar_pos_inf(), false, true, policy)
+		}
+		if a.lo_val == 0.0 {
+			lo := pow_neg_pos_rounded(a.hi_val, exp_mag)
+			return make_bound_from_scalar(lo, scalar_pos_inf(), false, true, policy)
+		}
+		if a.hi_val == 0.0 {
+			hi := negate_scalar(pow_neg_pos_rounded(-a.lo_val, exp_mag))
+			return make_bound_from_scalar(scalar_neg_inf(), hi, false, true, policy)
+		}
+		// 0 strictly inside a with odd negative exponent: hull of (-Inf, -(-lo)^-m] U [hi^-m, +Inf),
+		// applying the same inward ray-collapse rules as div_split.
+		iv1, ovf1 := ray_lower_from_scalar(negate_scalar(pow_neg_pos_rounded(-a.lo_val, exp_mag)),
+			policy)!
+		iv2, ovf2 := ray_upper_from_scalar(pow_neg_pos_rounded(a.hi_val, exp_mag), policy)!
+		ovf := ovf1 || ovf2
+		if iv1.is_empty() && iv2.is_empty() {
+			return make_empty_bound(policy, ovf, true)
+		}
+		if iv1.is_empty() {
+			return Bound{
+				val:      iv2
+				round:    policy.rounding
+				stat:     status_for_div_zero_ray(iv2, ovf, policy)
+				ovf:      ovf
+				div_zero: true
+				valid:    true
+			}
+		}
+		if iv2.is_empty() {
+			return Bound{
+				val:      iv1
+				round:    policy.rounding
+				stat:     status_for_div_zero_ray(iv1, ovf, policy)
+				ovf:      ovf
+				div_zero: true
+				valid:    true
+			}
+		}
+		stat := if policy.rounding == .outward {
+			if ovf { EnclosureStatus.overflow_extended } else { EnclosureStatus.enclosed }
+		} else {
+			EnclosureStatus.non_enclosing
+		}
+		return Bound{
+			val:      entire()
+			round:    policy.rounding
+			stat:     stat
+			ovf:      ovf
+			div_zero: true
+			valid:    true
+		}
+	}
+	if a.lo_val > 0.0 {
+		lo := pow_neg_pos_rounded(a.hi_val, exp_mag)
+		hi := pow_neg_pos_rounded(a.lo_val, exp_mag)
+		return make_bound_from_scalar(lo, hi, a.is_bounded(), false, policy)
+	}
+	if (exp_mag & 1) == 0 {
+		lo := pow_neg_pos_rounded(-a.lo_val, exp_mag)
+		hi := pow_neg_pos_rounded(-a.hi_val, exp_mag)
+		return make_bound_from_scalar(lo, hi, a.is_bounded(), false, policy)
+	}
+	lo := negate_scalar(pow_neg_pos_rounded(-a.hi_val, exp_mag))
+	hi := negate_scalar(pow_neg_pos_rounded(-a.lo_val, exp_mag))
+	return make_bound_from_scalar(lo, hi, a.is_bounded(), false, policy)
 }
 
 // pow_int computes the tight enclosure of `{ x^n : x in a }` for integer exponent `n`.
@@ -854,61 +897,16 @@ pub fn pow_int(a Interval, n int, policy IntervalPolicy) !Bound {
 		if a.contains_zero() {
 			return errors.new_literal(err_domain_error, .invalid_input, '0^0 is undefined')
 		}
-		return make_bound_from_endpoints(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, false, false,
-			policy)
+		one := ScalarResult{
+			down: 1.0
+			up:   1.0
+			rn:   1.0
+		}
+		return make_bound_from_scalar(one, one, true, false, policy)
 	}
 	exp_mag := if n < 0 { u64(-(i64(n) + 1)) + u64(1) } else { u64(n) }
 	if n < 0 {
-		if a.contains_zero() && policy.div_zero_policy == .reject {
-			return errors.new_literal(err_division_by_zero, .invalid_input, 'negative power of interval containing zero')
-		}
-		one := point(1.0)!
-		if a.contains_zero() {
-			pos := pow_uint(a, exp_mag, policy)!
-			res := div(one, pos.interval(), policy)!
-			ovf := pos.ovf || res.ovf
-			div_zero := pos.div_zero || res.div_zero
-			mut stat := res.stat
-			if policy.rounding == .outward {
-				if ovf {
-					stat = .overflow_extended
-				} else if pos.stat == .exact && res.stat == .exact {
-					stat = .exact
-				} else {
-					stat = .enclosed
-				}
-			}
-			return Bound{
-				val:      res.val
-				round:    res.round
-				stat:     stat
-				ovf:      ovf
-				div_zero: div_zero
-				valid:    true
-			}
-		}
-		recip := div(one, a, policy)!
-		res := pow_uint(recip.interval(), exp_mag, policy)!
-		ovf := recip.ovf || res.ovf
-		div_zero := recip.div_zero || res.div_zero
-		mut stat := res.stat
-		if policy.rounding == .outward {
-			if ovf {
-				stat = .overflow_extended
-			} else if recip.stat == .exact && res.stat == .exact {
-				stat = .exact
-			} else {
-				stat = .enclosed
-			}
-		}
-		return Bound{
-			val:      res.val
-			round:    res.round
-			stat:     stat
-			ovf:      ovf
-			div_zero: div_zero
-			valid:    true
-		}
+		return pow_neg_uint(a, exp_mag, policy)
 	}
 	return pow_uint(a, exp_mag, policy)
 }
@@ -929,8 +927,8 @@ pub fn dot(a []Interval, b []Interval, policy IntervalPolicy) !Bound {
 			return make_empty_bound(policy, false, false)
 		}
 	}
-	mut acc := make_bound_from_endpoints(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false,
-		policy)!
+	z := ScalarResult{}
+	mut acc := make_bound_from_scalar(z, z, true, false, policy)!
 	mut any_ovf := false
 	mut all_exact := acc.stat == .exact
 	for i := 0; i < a.len; i++ {
