@@ -1,5 +1,6 @@
 module interval
 
+import base.errors
 import math
 
 struct LawRng {
@@ -211,5 +212,87 @@ fn test_exact_error_oracle_adversarial_bits() ! {
 		hi := b.interval().hi()!
 		assert exact_div_sign_ok(p[0], p[1], lo, hi)
 		assert hi <= next_up(lo)
+	}
+}
+
+fn test_law_mixed_infinite_overflow_never_returns_invalid_bounds() ! {
+	max_f := math.f64_from_bits(u64(0x7fefffffffffffff))
+	pt_max := point(max_f)!
+	pt_neg_max := point(-max_f)!
+	pt_two := point(2.0)!
+	pt_half := point(0.5)!
+	cases_a := [
+		new_extended(max_f, math.inf(1))!,
+		new_extended(math.inf(-1), max_f)!,
+		new_extended(math.inf(-1), -max_f)!,
+	]
+	defer {
+		unsafe { cases_a.free() }
+	}
+	roundings := [RoundingMode.outward, .nearest, .inward]
+	defer {
+		unsafe { roundings.free() }
+	}
+	for r in roundings {
+		rej := IntervalPolicy{
+			rounding:        r
+			overflow_policy: .reject
+			div_zero_policy: .extended
+		}
+		sat := IntervalPolicy{
+			rounding:        r
+			overflow_policy: .saturate_inf
+			div_zero_policy: .extended
+		}
+		for iv in cases_a {
+			// Every saturating overflow must produce a valid Bound/SplitBound (never err_invalid_bounds)
+			// and under .outward must guarantee enclosure with .overflow_extended.
+			hi_iv := iv.hi()!
+			b_add := if hi_iv == -max_f {
+				add(iv, pt_neg_max, sat)!
+			} else {
+				add(iv, pt_max, sat)!
+			}
+			assert b_add.is_valid() && b_add.overflowed()
+			if r == .outward {
+				assert b_add.is_enclosure_guaranteed() && b_add.status() == .overflow_extended
+			}
+
+			b_sub := if hi_iv == -max_f {
+				sub(iv, pt_max, sat)!
+			} else {
+				sub(iv, pt_neg_max, sat)!
+			}
+			assert b_sub.is_valid() && b_sub.overflowed()
+
+			b_mul := mul(iv, pt_two, sat)!
+			assert b_mul.is_valid() && b_mul.overflowed()
+
+			b_div := div(iv, pt_half, sat)!
+			assert b_div.is_valid() && b_div.overflowed()
+
+			b_pow := pow_int(iv, 3, sat)!
+			assert b_pow.is_valid() && b_pow.overflowed()
+
+			// Under .reject, every one of these must fail with err_overflow (231506).
+			if _ := mul(iv, pt_two, rej) {
+				assert false
+			} else {
+				assert errors.code_of(err) == err_overflow
+				errors.destroy_error(err)
+			}
+			if _ := div_split(iv, pt_half, rej) {
+				assert false
+			} else {
+				assert errors.code_of(err) == err_overflow
+				errors.destroy_error(err)
+			}
+			if _ := pow_int(iv, 3, rej) {
+				assert false
+			} else {
+				assert errors.code_of(err) == err_overflow
+				errors.destroy_error(err)
+			}
+		}
 	}
 }

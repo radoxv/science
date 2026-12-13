@@ -49,6 +49,18 @@ rounding:
   using `math.fma` (with power-of-two scaling when residuals can underflow)
   determine the exact rounding sign. Scalar helpers `div_down`/`div_up` return
   `NaN` when `b == 0.0`, and `sqrt_down`/`sqrt_up` return `NaN` when `x < 0.0`.
+- **Per-endpoint overflow semantics:** finite overflow is tracked per scalar
+  endpoint (independent of whether another endpoint or operand is already
+  `±Inf`) based on whether the exact real endpoint exceeds `[-max_f64, max_f64]`.
+  Under `OverflowPolicy.reject`, any overflowing finite endpoint returns
+  `err_overflow` (`231506`) across `.outward`, `.nearest`, and `.inward`
+  (never `err_invalid_bounds`). Under `OverflowPolicy.saturate_inf`, `.outward`
+  saturates to `[max_f64, +Inf]` / `[-Inf, -max_f64]` with `.overflow_extended`,
+  `.nearest` clamps degenerate `[+Inf, +Inf]` / `[-Inf, -Inf]` bounds to
+  `[max_f64, +Inf]` / `[-Inf, -max_f64]` with `.non_enclosing`, and `.inward`
+  returns `empty()` with `.empty_domain` when no representable non-empty inner
+  interval exists. `pow_int` uses normalized 106-bit double-double arithmetic
+  for powers and negative powers to avoid spurious intermediate overflow/underflow.
 
 ## Public Types and Operations
 

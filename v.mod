@@ -1,7 +1,7 @@
 Module {
 	name: 'science'
 	description: 'Explicit-policy scientific computing for V: sparse matrices and preconditioners, ODE/PDE and iterative/constrained solvers, verified outward-rounded interval arithmetic, compressed graphs, and reproducible parameter-sweep experiments'
-	version: '0.1.0'
+	version: '0.1.1'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/science'
