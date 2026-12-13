@@ -1,40 +1,22 @@
 # science
 
-[![CI](https://github.com/radoxv/science/actions/workflows/ci.yml/badge.svg)](https://github.com/radoxv/science/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
+[![CI](https://img.shields.io/github/actions/workflow/status/radoxv/science/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/radoxv/science/actions/workflows/ci.yml)
+![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5D87BF?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-455A64?style=flat-square)](LICENSE)
+[![Sponsor](https://img.shields.io/badge/sponsor-rad--ox-EA4AAA?style=flat-square&logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
-Explicit-policy scientific computing for **V**: sparse matrices and
-preconditioners, ODE/PDE and iterative/constrained solvers, verified
-outward-rounded interval arithmetic, compressed graphs, and reproducible
-experiments with parameter sweeps and lineage.
+Scientific computing for V: sparse matrices and preconditioners, iterative
+linear/ODE/1D-BVP/constrained solvers, software-verified outward-rounded
+interval arithmetic, compressed CSR graphs, and reproducible parameter-sweep
+experiments.
 
-- **Separate mechanism from policy:** duplicate aggregation, zero-drop
-  thresholds, floating-point evaluation (`kernels.FpMode`), NaN handling
-  (`kernels.NanPolicy`), view aliasing (`memory.AliasPolicy`), preconditioner
-  pivots, solver tolerances, interval rounding and division-by-zero handling,
-  uncertainty combination methods, graph directedness/weights, sweep ordering,
-  and failure policies are always explicit. Unset enums and zero-value structs
-  fail closed.
-- **Progressive ecosystem dogfooding (Phase 07 acyclic DAG):** built directly
-  on lower ecosystem layers without duplicating buffers, views, tensors, dense
-  factorizations, bounded rings/bitsets, compensated reductions, deterministic
-  PRNGs, clocks, bounded metrics, or SHA-256 digests. Allowed runtime
-  dependencies are strictly
-  [`radoxv/collections`](https://github.com/radoxv/collections),
-  [`radoxv/inspect`](https://github.com/radoxv/inspect),
-  [`radoxv/kernels`](https://github.com/radoxv/kernels),
-  [`radoxv/linalg`](https://github.com/radoxv/linalg), and
-  [`radoxv/observe`](https://github.com/radoxv/observe) (plus lower layers
-  `base`, `memory`, `tensor`, and transitive packages declared in CI).
-- **Default GC and `-gc none`:** every owning matrix, builder, preconditioner,
-  solution, graph, frontier, path, spec, sweep, and experiment result exposes
-  an idempotent `destroy()`, verified for zero leaks under ASan/LSan/UBSan via
-  `make lsan`.
+- **Pure-V CPU baselines:** zero external C libraries (no SuiteSparse, PETSc, SUNDIALS, or MPFI linkage).
+- **Explicit numerical settings:** duplicate aggregation, solver tolerances, interval rounding/division policies, graph weights, and sweep failure rules are caller-supplied.
+- **GC and `-gc none`:** owning matrices, graphs, paths, and experiment reports release memory via `destroy()`; Linux CI checks 0 leaks under ASan/LSan/UBSan.
 
 ## Installation
 
-Add `science` and its ecosystem dependencies to your `v.mod`:
+Add `science` and its dependencies to your `v.mod` (exact tested refs including transitive deps live in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 ```v
 Module {
@@ -56,32 +38,19 @@ Module {
 
 ## Quick Start
 
-Assemble a sparse SPD matrix, solve it with Conjugate Gradient, compute an
-outward-rounded interval product, find a shortest path on a compressed directed
-graph, and run a deterministic seeded experiment with lineage digest.
+Assemble a sparse SPD matrix and solve it with Conjugate Gradient, compute an
+outward-rounded interval product, and run Dijkstra on a compressed directed
+graph:
 
 ```v
 module main
 
-import base.clock
 import base.context as bctx
 import base.errors
-import inspect
-import kernels.random
-import observe
-import science.experiments
 import science.graph
 import science.interval
 import science.solvers
 import science.sparse
-
-fn trial_fn(ctx &bctx.Context, input &experiments.TrialInput, mut out experiments.TrialOutput, user_data voidptr) ! {
-	_ = ctx
-	_ = user_data
-	mut rng := input.seed.new_rng()!
-	val := rng.next_f64_unit()!
-	out.record_metric('energy', val)!
-}
 
 fn run() ! {
 	mut sb := sparse.new_sparse_builder(sparse.strict_builder_config(2, 2, 4)!)!
@@ -96,25 +65,15 @@ fn run() ! {
 	defer {
 		a.destroy()
 	}
-	rhs := [1.0, 2.0]
-	defer {
-		unsafe { rhs.free() }
-	}
-	mut x := [0.0, 0.0]
-	defer {
-		unsafe { x.free() }
-	}
+
 	ctx := bctx.background()
-	lcfg := solvers.strict_cg_config(64, solvers.Tolerance{
-		abs_tol: 1e-12
-		rel_tol: 1e-12
-	})!
-	rep := solvers.solve_linear_into(&ctx, &a, rhs, mut x, lcfg)!
+	mut x := [0.0, 0.0]
+	lcfg := solvers.strict_cg_config(64, solvers.Tolerance{ abs_tol: 1e-12, rel_tol: 1e-12 })!
+	rep := solvers.solve_linear_into(&ctx, &a, [1.0, 2.0], mut x, lcfg)!
 	assert rep.status == .converged
 
-	iv_a := interval.new(1.0, 2.0)!
-	iv_b := interval.new(3.0, 4.0)!
-	bnd := interval.mul(iv_a, iv_b, interval.strict_outward_policy())!
+	bnd := interval.mul(interval.new(1.0, 2.0)!, interval.new(3.0, 4.0)!,
+		interval.strict_outward_policy())!
 	assert bnd.is_enclosure_guaranteed()
 
 	mut gb := graph.new_graph_builder(graph.strict_directed_builder_config(3, 4)!)!
@@ -127,54 +86,11 @@ fn run() ! {
 	defer {
 		g.destroy()
 	}
-	src := g.node(0)!
-	dst := g.node(2)!
-	mut path := g.shortest_path(&ctx, src, dst, graph.strict_dijkstra_config())!
+	mut path := g.shortest_path(&ctx, g.node(0)!, g.node(2)!, graph.strict_dijkstra_config())!
 	defer {
 		path.destroy()
 	}
 	assert path.is_reachable()
-
-	wall := clock.new_timestamp(1_700_000_000, 0, 0, .utc_z, 0, .manual)!
-	mut mc := clock.new_manual_clock(wall, 1000)!
-	defer {
-		mc.destroy()
-	}
-	clk := observe.manual_clock_ref(mc)!
-	payload := [u8(1), 2, 3, 4]
-	defer {
-		unsafe { payload.free() }
-	}
-	mut spec := experiments.new_experiment_spec(experiments.ExperimentConfig{
-		name:                     'demo'
-		protocol:                 'monte-carlo-v1'
-		version:                  '0.1.0'
-		env_label:                'workstation'
-		toolchain:                inspect.ToolchainPin{
-			v_version:   '0.5.3'
-			v_commit:    'c53fad065b549fcb50406f59aeea1b1c320541af'
-			c_compiler:  'gcc'
-			target_os:   'linux'
-			target_arch: 'x86_64'
-		}
-		input_digest:             inspect.sha256_bytes(payload)
-		seed:                     experiments.new_seed(random.seed_from_u64(42), .pcg32_v1)!
-		replicates:               3
-		replicate_failure_policy: .stop_on_first_failure
-		max_metrics:              4
-		max_artifacts:            4
-		nan_policy:               .reject
-		clock:                    clk
-	})!
-	defer {
-		spec.destroy()
-	}
-	mut res := experiments.run(&ctx, &spec, trial_fn, unsafe { nil })!
-	defer {
-		res.destroy()
-	}
-	assert res.status() == .succeeded
-	assert res.repro_digest().is_valid()
 }
 
 fn main() {
@@ -186,85 +102,60 @@ fn main() {
 }
 ```
 
-See the runnable examples in [`examples/basic/`](examples/basic/) (sparse CSR/CSC,
-preconditioned CG, interval enclosures, graph shortest paths),
-[`examples/solvers/`](examples/solvers/) (RK45 adaptive ODE, stiff implicit
-Euler, 1D Poisson BVP, constrained Augmented Lagrangian optimization), and
-[`examples/experiments/`](examples/experiments/) (reproducible parameter sweep,
-artifacts, lineage digests, and `observe.meters` telemetry).
+See [`examples/basic/`](examples/basic/), [`examples/solvers/`](examples/solvers/)
+(RK45 ODE, implicit Euler, 1D Poisson BVP, Augmented Lagrangian), and
+[`examples/experiments/`](examples/experiments/) (parameter sweeps and lineage
+digests), all verified leak-free with `make lsan`.
 
 ## Modules
 
-| Module | Import | Use it for |
-| --- | --- | --- |
-| [Sparse](docs/modules/sparse.md) | `import science.sparse` | `Csr`, `Csc`, `Coo`, bounded `SparseBuilder` with explicit duplicate/zero-drop policies, `mul_vec_into`/`mul_vec`/`mul_trans_vec_into`, dense `tensor.Tensor[f64]` conversion, sparse matrix norms, and `Preconditioner` (Identity, Jacobi, SSOR, ILU(0)) |
-| [Solvers](docs/modules/solvers.md) | `import science.solvers` | `Tolerance`, `SolveReport`, `LinearSolver` (CG, BiCGSTAB, restarted GMRES(m) over `science.sparse.Csr`), `OdeProblem` and `Integrator` (RK4, adaptive Dormand-Prince RK45, implicit Backward Euler via `linalg.lu`), 1D Dirichlet Poisson BVP, and Augmented Lagrangian constrained optimization via `linalg.optimize` |
-| [Interval](docs/modules/interval.md) | `import science.interval` | Pure-value `Interval`, `RoundingMode` (verified IEEE-754 EFT outward rounding without global FPU state mutation), `Bound` (explicit enclosure/overflow status and division-by-zero policies including IEEE-1788 two-part split), interval Newton contraction, and deterministic `Uncertainty` (strictly separated from probabilistic models) |
-| [Graph](docs/modules/graph.md) | `import science.graph` | Compressed `CsrGraph` with graph-scoped `NodeId`, `Edge`, `Topology` snapshot, bounded `Frontier` (`collections.queue.Ring` + `collections.bitset.BitSet`), `Path` (BFS, Dijkstra, Bellman-Ford with negative-cycle detection, DAG DP), Kahn topological sort, connected & Tarjan SCC components, and Hopcroft-Karp bipartite matching |
-| [Experiments](docs/modules/experiments.md) | `import science.experiments` | Content-addressed `ExperimentSpec`, versioned deterministic `Seed` (`kernels.random`), `Artifact` / `ArtifactView` (`inspect.Digest` + `origin` + `inspect.artifacts.ArtifactRef` interop), bounded `ParameterSweep` (lexicographic and deterministic shuffled), `RunReport` with Welford metric uncertainty and wall-clock-invariant lineage `repro_digest`, and optional `observe.meters` instrumentation |
+Root module `science.v` (`import science`) exposes `science.version` and the
+module error-range bounds (`error_range_min`/`error_range_max`) alongside five
+submodules:
+
+| Module | Import | Summary |
+| :--- | :--- | :--- |
+| [Sparse](docs/modules/sparse.md) | `import science.sparse` | `Csr`, `Csc`, `Coo`, `SparseBuilder`, matrix-vector ops, `Preconditioner` (Identity, Jacobi, SSOR, ILU(0)) |
+| [Solvers](docs/modules/solvers.md) | `import science.solvers` | `LinearSolver` (CG, BiCGSTAB, GMRES), ODE `Integrator` (RK4, RK45, implicit Euler), 1D Poisson BVP, Augmented Lagrangian |
+| [Interval](docs/modules/interval.md) | `import science.interval` | Pure-value `Interval`, software-verified IEEE-754 EFT outward rounding, `Bound`, interval Newton step, `Uncertainty` |
+| [Graph](docs/modules/graph.md) | `import science.graph` | Static `CsrGraph`, BFS/Dijkstra/Bellman-Ford/DAG shortest paths, Kahn topological sort, Tarjan SCC, Hopcroft-Karp |
+| [Experiments](docs/modules/experiments.md) | `import science.experiments` | `ExperimentSpec`, versioned `Seed`, `Artifact`, `ParameterSweep`, Welford `RunReport`, wall-clock-invariant `repro_digest` |
+
+## Scope & Limits
+
+- **Interval arithmetic requirements:** `science.interval` uses error-free transforms without mutating FPU rounding flags; soundness assumes standard IEEE-754 binary64 round-to-nearest-even without `-ffast-math` or FMA contraction. Transcendental interval functions (`sin`, `exp`, `log`) are not included in `v0.1.0`.
+- **Solver scope:** `science.solvers` covers iterative linear systems, ODEs, a 1D Dirichlet Poisson BVP, and Augmented Lagrangian optimization (not a general PDE or root-finding suite); `SolveStatus` never conflates non-convergence or step underflow with `.converged`.
+- **Static graphs & in-memory experiments:** `science.graph` targets immutable CSR graphs (rebuild via `GraphBuilder` for edits); `science.experiments` records lineage in memory without persistent artifact storage or cryptographic signing in `v0.1.0`.
 
 ## Documentation
 
-- [Architecture and import DAG](docs/architecture.md) · [API design](docs/api-design.md)
-- [Ownership, lifetime, and `-gc none` safety](docs/ownership-lifetime.md) · [Mathematical laws](docs/laws.md)
-- [DRIFT contracts](docs/contract.md) · [Testing](docs/testing.md) · [Governance](docs/governance.md) · [Evidence](docs/evidence.md)
-- [Release checklist](docs/release.md) · [Changelog](CHANGELOG.md)
-
-## Scope and Non-Guarantees
-
-- Pure-V deterministic CPU baselines in `v0.1.0` with zero external C
-  libraries (no SuiteSparse, PETSc, SUNDIALS, MPFI, or BLAS binary linkage).
-- `science.interval` implements software-verified IEEE-754 binary64 outward
-  rounding using Knuth `TwoSum`, `math.fma(a, b, -p)` with `2^512` scaling on
-  residual underflow (`|p| < 2^-969`), residual-checked division/square-root,
-  and exact bit-level `next_down`/`next_up`. Soundness requires standard
-  IEEE-754 binary64 round-to-nearest-even CPU mode without FMA contraction
-  (`-ffp-contract=off`), without `-ffast-math`, and without x87 80-bit double
-  rounding. It never mutates thread-local FPU rounding flags (`fesetround`);
-  transcendental interval functions (`sin`, `exp`, `log`) are not included in
-  `v0.1.0`.
-- `science.solvers` provides deterministic baseline iterative linear solvers
-  (CG, BiCGSTAB, GMRES), ODE integrators (RK4, RK45, implicit Backward Euler),
-  a 1D Dirichlet Poisson BVP helper, and an Augmented Lagrangian constrained
-  optimization solver. Convergence is guaranteed only within declared
-  tolerances, step/iteration budgets, and mathematical assumptions (e.g., SPD
-  for CG, smoothness/regularity for Newton and Augmented Lagrangian); `SolveStatus`
-  never conflates non-convergence, breakdown, step underflow, or cancellation
-  with `.converged`.
-- `science.graph` targets static CSR graphs with integer indices and `f64`
-  edge weights. Dynamic online graph mutations require rebuilding via
-  `GraphBuilder`. Negative weights are rejected by Dijkstra and handled
-  explicitly by Bellman-Ford (failing closed on reachable negative cycles).
-- `science.experiments` records deterministic provenance digests, PRNG seeds,
-  metrics, artifacts, and failures in memory. Persistent artifact storage,
-  distributed cluster execution, and cryptographic signing of provenance
-  receipts are outside the scope of `v0.1.0`.
-- V does not enforce compile-time borrow checking. Lifetime safety of callback
-  `user_data`, borrowed views, and single-owner `destroy()` under `-gc none`
-  are runtime contracts verified by ASan/LSan/UBSan and tests, not static
-  compiler proofs.
+- [Architecture & Import DAG](docs/architecture.md) · [API Design](docs/api-design.md)
+- [Ownership & Lifetime (`-gc none`)](docs/ownership-lifetime.md) · [Mathematical Laws](docs/laws.md)
+- [Behaviour Contracts (DRIFT)](docs/contract.md) · [Testing](docs/testing.md) · [Governance](docs/governance.md) · [Evidence](docs/evidence.md) · [Release Checklist](docs/release.md) · [Changelog](CHANGELOG.md)
 
 ## Verification & Development
 
-Pinned toolchain, lint policy, dependency versions, and DRIFT metadata live in
-[`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
-[`vlint.toml`](vlint.toml), [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
-(`v_deps`), and [`tools/drift/cli-version`](tools/drift/cli-version)
-(5 contracts / 55 cases). Install the declared `radoxv/*` dependencies in
-`~/.vmodules` or check them out as siblings under the same parent directory.
+Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
+[`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 55
+cases, all owner-approved).
 
 ```sh
-make check   # imports, docs and Quick Start, external probe, fmt, vet, tests,
-             # ASan/LSan/UBSan, lint, DRIFT with mutants, bridge provenance
-make package # reproducible source archive and SHA256SUMS in .build/dist
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate
+make package                                  # reproducible source archive and SHA256SUMS in .build/dist
 ```
 
-[Organization CI](https://github.com/radoxv/.github) runs documentation checks,
-native Linux and Windows tests, external consumer probes, and Linux sanitizer
-and lint checks. `make lsan` compiles and runs every native test file and
-example under `-gc none` with ASan/LSan/UBSan. The local DRIFT gate is
-separate from ordinary CI; see [governance](docs/governance.md) and
-[evidence](docs/evidence.md).
+<details>
+<summary>Individual verification targets</summary>
+
+`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
+
+</details>
+
+Shared CI in [`radoxv/.github`](https://github.com/radoxv/.github) runs docs
+checks, native Linux/Windows tests, Linux ASan/LSan/UBSan checks, `vlint`, and
+DRIFT schema validation. The mutation-backed DRIFT gate runs locally and on
+protected releases.
 
 ## Community & Support
 
@@ -274,4 +165,4 @@ separate from ordinary CI; see [governance](docs/governance.md) and
 
 ## License
 
-MIT License ([`LICENSE`](LICENSE)).
+MIT — see [`LICENSE`](LICENSE).
