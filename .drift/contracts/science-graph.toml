@@ -162,7 +162,7 @@ then.category = "limit_exceeded"
 then.text_output = "unset=232001|neg_mw=232001|cap=232014|gt_mw=232021|frac=232021|neg_w=232008|nan=232018|relax=232014"
 
 [approval]
-behavior_ref = "dr2b:42c623e7b28a"
+behavior_ref = "dr2b:cb7fd5870024"
 assurance_ref = "dr2a:c1363a35f163"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T23:38:44Z
+at = 2026-12-15T11:31:08Z
