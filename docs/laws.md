@@ -13,10 +13,13 @@ independent oracles that do not reuse production internals.
 - **Format round-trip identity:** `COO -> CSR -> CSC -> CSR` and
   `(A^T)^T == A` preserve exact shape, `nnz`, sorted index invariants, and
   element values.
-- **Duplicate normalization laws:** `.sum` equals the sum of duplicate values
-  at each `(row, col)` independent of insertion permutation (within compensated
-  float error); `.replace` retains the last inserted entry; `.reject` fails
-  closed without mutating builder state.
+- **Duplicate normalization & COO reference oracle:** `.sum` equals the sum of
+  duplicate values at each `(row, col)` independent of insertion permutation
+  (within compensated float error); `.replace` retains the last inserted entry;
+  `.reject` fails closed without mutating builder state. An independent
+  reference COO normalizer verifies bit-for-bit `row_ptr`/`col_idx`/`values`
+  and `col_ptr`/`row_idx`/`values` parity across rectangular, empty-row,
+  dense-row, duplicate, `-0.0`, and `zero_drop` boundary cases.
 - **Preconditioner identity:** for diagonal SPD matrices, Jacobi and ILU(0)
   satisfy `M * apply(r) == r` to machine precision; SSOR satisfies symmetry for
   symmetric SPD `A` and `0 < omega < 2`.
@@ -66,11 +69,13 @@ independent oracles that do not reuse production internals.
 
 ## `science.graph`
 
-- **Small-graph exact oracle (Floyd-Warshall / exhaustive BFS):** on generated
-  small directed and undirected graphs, Dijkstra (non-negative weights),
-  Bellman-Ford (including negative weights), and DAG DP agree identically with
-  an independent $O(V^3)$ all-pairs oracle on reachability and shortest-path
-  cost.
+- **Small-graph exact oracle (Floyd-Warshall / Dijkstra / exhaustive BFS):** on
+  generated small directed and undirected graphs (including zero-weight cycles,
+  parallel multi-edges, self-loops, and unreachable targets), Dijkstra
+  (non-negative weights), 0-1 BFS (`W <= 1`), Dial's circular buckets
+  (`W = 0, 1, 16, 64`), Bellman-Ford (including negative weights), and DAG DP
+  agree identically with independent reference oracles on reachability and
+  shortest-path cost.
 - **Path validity:** every reachable `Path` starts at `source`, ends at
   `target`, traverses existing graph edges, and has `total_cost` equal to the
   sum of traversed edge weights.

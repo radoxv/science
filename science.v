@@ -7,7 +7,7 @@
 module science
 
 // version is the current library release version matching v.mod.
-pub const version = '0.1.1'
+pub const version = '0.2.0'
 
 // error_range_min is the inclusive lower bound of the error code block assigned
 // to radoxv/science in the V6 ecosystem registry.

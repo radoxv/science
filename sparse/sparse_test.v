@@ -547,3 +547,169 @@ fn test_preconditioners_and_singular_pivots() {
 	assert math.abs(dst_tri[1] - 0.5225830078125) < 1e-15
 	assert math.abs(dst_tri[2] - 0.6181640625) < 1e-15
 }
+
+fn test_coo_counting_prefix_sum_edge_cases() {
+	// 1. nnz == 0 on rectangular 3x5 (CSR and CSC)
+	empty_r := []int{}
+	empty_c := []int{}
+	empty_v := []f64{}
+	defer {
+		unsafe {
+			empty_r.free()
+			empty_c.free()
+			empty_v.free()
+		}
+	}
+	mut c0 := new_coo(3, 5, empty_r, empty_c, empty_v, .reject) or { panic(err) }
+	defer {
+		c0.destroy()
+	}
+	assert !c0.has_duplicates()
+	mut z_csr := c0.to_csr(.sum, .drop_exact_zero, 0.0, .reject) or { panic(err) }
+	mut z_csc := c0.to_csc(.sum, .drop_exact_zero, 0.0, .reject) or { panic(err) }
+	defer {
+		z_csr.destroy()
+		z_csc.destroy()
+	}
+	assert z_csr.rows() == 3 && z_csr.cols() == 5 && z_csr.nnz() == 0
+	assert z_csc.rows() == 3 && z_csc.cols() == 5 && z_csc.nnz() == 0
+
+	// 2. Dense single row (> 32 entries to exercise ping-pong merge sort: odd & even passes)
+	// with leading/middle/trailing empty rows and duplicates verifying last-wins stability
+	mut dr := []int{cap: 150}
+	mut dc := []int{cap: 150}
+	mut dv := []f64{cap: 150}
+	defer {
+		unsafe {
+			dr.free()
+			dc.free()
+			dv.free()
+		}
+	}
+	// Row 2 gets 70 reversed columns + duplicate column 10 appearing 3 times (last wins = 99.5)
+	for i := 0; i < 70; i++ {
+		dr << 2
+		dc << (69 - i)
+		dv << f64(i + 1)
+	}
+	dr << 2
+	dc << 10
+	dv << -50.0
+	dr << 2
+	dc << 10
+	dv << 99.5
+	// Row 4 gets 40 already-sorted columns (fast path) + -0.0 entry
+	for i := 0; i < 40; i++ {
+		dr << 4
+		dc << i
+		dv << if i == 5 { -0.0 } else { f64(i + 1) }
+	}
+	mut c_dense := new_coo(6, 80, dr, dc, dv, .reject) or { panic(err) }
+	defer {
+		c_dense.destroy()
+	}
+	assert c_dense.has_duplicates()
+	mut csr_rep := c_dense.to_csr(.replace, .keep, 0.0, .reject) or { panic(err) }
+	defer {
+		csr_rep.destroy()
+	}
+	assert csr_rep.nnz() == 110
+	assert (csr_rep.get(2, 10) or { panic(err) }) == 99.5
+	// -0.0 sign bit preserved under .keep
+	neg0_val := csr_rep.get(4, 5) or { panic(err) }
+	assert math.f64_bits(neg0_val) == math.f64_bits(-0.0)
+	// Leading/middle/trailing empty rows 0, 1, 3, 5
+	mut rcols := []int{len: 80}
+	mut rvals := []f64{len: 80}
+	defer {
+		unsafe {
+			rcols.free()
+			rvals.free()
+		}
+	}
+	assert (csr_rep.copy_row_into(mut rcols, mut rvals, 0) or { panic(err) }) == 0
+	assert (csr_rep.copy_row_into(mut rcols, mut rvals, 1) or { panic(err) }) == 0
+	assert (csr_rep.copy_row_into(mut rcols, mut rvals, 3) or { panic(err) }) == 0
+	assert (csr_rep.copy_row_into(mut rcols, mut rvals, 5) or { panic(err) }) == 0
+
+	// 3. All entries canceled / dropped -> nnz == 0
+	cr := [1, 1, 0]
+	cc := [2, 2, 0]
+	cv := [3.5, -3.5, -0.0]
+	defer {
+		unsafe {
+			cr.free()
+			cc.free()
+			cv.free()
+		}
+	}
+	mut c_all_drop := new_coo(3, 4, cr, cc, cv, .reject) or { panic(err) }
+	defer {
+		c_all_drop.destroy()
+	}
+	mut csr_all_drop := c_all_drop.to_csr(.sum, .drop_exact_zero, 0.0, .reject) or { panic(err) }
+	mut csc_all_drop := c_all_drop.to_csc(.sum, .drop_exact_zero, 0.0, .reject) or { panic(err) }
+	defer {
+		csr_all_drop.destroy()
+		csc_all_drop.destroy()
+	}
+	assert csr_all_drop.nnz() == 0 && csc_all_drop.nnz() == 0
+
+	// 4. NaN/Inf in Coo (built with .propagate) fails closed atomically under .reject
+	nr := [0, 1]
+	nc := [1, 0]
+	nv := [1.0, math.nan()]
+	defer {
+		unsafe {
+			nr.free()
+			nc.free()
+			nv.free()
+		}
+	}
+	mut c_nan := new_coo(2, 2, nr, nc, nv, .propagate) or { panic(err) }
+	defer {
+		c_nan.destroy()
+	}
+	if mut _ := c_nan.to_csr(.sum, .drop_exact_zero, 0.0, .reject) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	if mut _ := c_nan.to_csc(.sum, .drop_exact_zero, 0.0, .reject) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	// Original Coo remains intact
+	assert c_nan.is_valid() && c_nan.nnz() == 2
+
+	// 5. Hypersparse & max_int row-dimension has_duplicates() regression (O(nnz) space)
+	hr_dup := [1, 0, 1]
+	hr_uniq := [1, 0, 2]
+	hc := [0, 0, 0]
+	hv := [1.0, 2.0, 3.0]
+	defer {
+		unsafe {
+			hr_dup.free()
+			hr_uniq.free()
+			hc.free()
+			hv.free()
+		}
+	}
+	mut c_max_dup := new_coo(max_int, 2, hr_dup, hc, hv, .reject) or { panic(err) }
+	mut c_max_uniq := new_coo(max_int, 2, hr_uniq, hc, hv, .reject) or { panic(err) }
+	mut c_huge_dup := new_coo(500_000_000, 500_000_000, hr_dup, hc, hv, .reject) or { panic(err) }
+	mut c_huge_uniq := new_coo(500_000_000, 500_000_000, hr_uniq, hc, hv, .reject) or { panic(err) }
+	defer {
+		c_max_dup.destroy()
+		c_max_uniq.destroy()
+		c_huge_dup.destroy()
+		c_huge_uniq.destroy()
+	}
+	assert c_max_dup.has_duplicates()
+	assert !c_max_uniq.has_duplicates()
+	assert c_huge_dup.has_duplicates()
+	assert !c_huge_uniq.has_duplicates()
+}

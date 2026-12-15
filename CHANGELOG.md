@@ -4,6 +4,36 @@ All notable changes to `radoxv/science` are documented in this file.
 
 ## [Unreleased]
 
+## 0.2.0
+
+- Add small-integer shortest-path solvers to `science.graph`:
+  - `ShortestPathAlgorithm.zero_one_bfs` (`strict_zero_one_bfs_config()`):
+    `O(V + E)` 0-1 BFS backed by a fixed preallocated circular deque (`2 * V`
+    capacity) supporting repeated back-then-front relaxations, zero-weight
+    cycles, and parallel edges.
+  - `ShortestPathAlgorithm.dial_buckets` (`strict_dial_config(max_weight)`):
+    Dial's algorithm with `W + 1` intrusive circular doubly-linked buckets
+    (worst-case `O(E + V * (W + 1))` — classically `O(E + V * W)` for `W >= 1`
+    — time, `O(V + W)` space) with explicit `ShortestPathConfig.max_weight ?int`
+    and hard ceiling `max_dial_bucket_weight` (`65536`).
+  - Add `err_invalid_weight` (`232021`) and fail-closed validation rejecting
+    negative, non-finite, non-integer, and out-of-range weights, plus a
+    defence-in-depth checked distance guard at the exact `f64` ceiling (`2^53`).
+- Upgrade `science.sparse` `COO -> CSR` and `COO -> CSC` normalization
+  (`Coo.to_csr`, `Coo.to_csc`, `SparseBuilder.build_csr`,
+  `SparseBuilder.build_csc`) and `Coo.has_duplicates` from global
+  `O(nnz log nnz)` sorting to degree counting, prefix sum, insertion-order
+  scatter, and per-row/column stable sorting (`O(rows + nnz + sum(d_i log d_i))`
+  for CSR, `O(cols + nnz + sum(d_j log d_j))` for CSC), preserving bit-exact
+  duplicate aggregation (`.sum`, `.replace`, `.reject`), post-aggregation
+  `zero_drop`, `-0.0` handling, `NaN`/`Inf` rejection, and error atomicity.
+- Add differential oracle law suites (0-1 BFS and Dial against Dijkstra; COO
+  normalization against an independent reference normalizer) and extend
+  `.drift/contracts/science-graph.toml` (5 contracts / 59 cases).
+- Update CI `v_deps` pins, enable `attach_drift_evidence: true` in
+  `.github/workflows/release.yml`, and exclude `.drift/` from source release
+  tarballs in `tools/package.sh`.
+
 ## 0.1.1
 
 - Fix `science.interval` finite overflow detection on mixed finite/infinite

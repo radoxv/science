@@ -62,20 +62,6 @@ else
                 mkdir -p -- "$payload/tools"
                 cp -- tools/v-commit "$payload/tools/v-commit"
             fi
-            if [ -f tools/drift/cli-version ]; then
-                mkdir -p -- "$payload/tools/drift"
-                cp -- tools/drift/cli-version "$payload/tools/drift/cli-version"
-            fi
-            if [ -d .drift ]; then
-                mkdir -p -- "$payload/.drift"
-                if [ -f .drift/config.toml ]; then cp -- .drift/config.toml "$payload/.drift/"; fi
-                if [ -d .drift/profiles ]; then cp -r -- .drift/profiles "$payload/.drift/profiles"; fi
-                if [ -d .drift/contracts ]; then cp -r -- .drift/contracts "$payload/.drift/contracts"; fi
-            fi
-            if [ -f .github/workflows/ci.yml ]; then
-                mkdir -p -- "$payload/.github/workflows"
-                cp -- .github/workflows/ci.yml "$payload/.github/workflows/ci.yml"
-            fi
             for root_v in ./*.v; do
                 [ -f "$root_v" ] || continue
                 case "$root_v" in

@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "science-graph"
-intent = "Verify CsrGraph construction (including 0-edge graphs and fresh graph_id per rebuild), cross-graph NodeId rejection, Dijkstra/Bellman-Ford (source-reachable vs disconnected negative cycle)/DAG-DP/BFS shortest paths, Kahn topological sort, connected/weak/Tarjan SCC components, Hopcroft-Karp undirected bipartite matching (rejecting directed and odd-cycle graphs), FrontierPushOutcome bounded capacity and BFS overflow atomicity, Topology identity snapshot, cooperative cancellation/deadline, and fail-closed policies."
+intent = "Verify CsrGraph construction (including 0-edge graphs and fresh graph_id per rebuild), cross-graph NodeId rejection, Dijkstra/Bellman-Ford (source-reachable vs disconnected negative cycle)/DAG-DP/BFS/0-1 BFS/Dial circular-bucket shortest paths, Kahn topological sort, connected/weak/Tarjan SCC components, Hopcroft-Karp undirected bipartite matching (rejecting directed and odd-cycle graphs), FrontierPushOutcome bounded capacity and BFS overflow atomicity, Topology identity snapshot, cooperative cancellation/deadline, and fail-closed policies."
 
 [use]
 profile = "science-api@1"
@@ -119,6 +119,47 @@ then.ok = false
 then.error_code = "232001"
 then.category = "invalid_input"
 then.text_output = "bcfg=232001|pcfg=232001|uninit=232002|unreach=232013|dir=232011"
+
+[cases.zero-one-bfs-shortest-path-zero-cycle-and-unreachable]
+at = ["unit"]
+writes = []
+when.operation = "zero_one_bfs_valid_and_unreach"
+then.ok = true
+then.error_code = ""
+then.float_output = 1.0
+then.bool_output = true
+then.items = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+then.text_output = "unreach=232013"
+
+[cases.zero-one-bfs-rejects-invalid-weights-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "zero_one_bfs_reject_invalid"
+then.ok = false
+then.error_code = "232021"
+then.category = "invalid_input"
+then.text_output = "neg=232008|frac=232021|gt1=232021|nan=232018|mw=232001"
+
+[cases.dial-buckets-shortest-path-wrap-and-zero-max-weight]
+at = ["unit"]
+writes = []
+when.operation = "dial_valid_wrap_and_w0"
+when.int_arg = 3
+then.ok = true
+then.error_code = ""
+then.float_output = 7.0
+then.bool_output = true
+then.items = [0.0, 3.0, 1.0, 4.0, 5.0]
+then.text_output = "w0_cost=0"
+
+[cases.dial-buckets-rejects-invalid-config-and-weights-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "dial_reject_invalid"
+then.ok = false
+then.error_code = "232014"
+then.category = "limit_exceeded"
+then.text_output = "unset=232001|neg_mw=232001|cap=232014|gt_mw=232021|frac=232021|neg_w=232008|nan=232018|relax=232014"
 
 [approval]
 behavior_ref = "dr2b:42c623e7b28a"

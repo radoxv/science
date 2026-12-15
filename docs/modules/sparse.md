@@ -47,15 +47,18 @@ interop, sparse matrix norms, and algebraic preconditioners (`Preconditioner`).
   `add_triplets(entries) !` validate bounds, finiteness, and capacity before
   mutating (error-atomic). `build_coo() !` snapshots staged triplets without
   mutating the builder (normalization happens in `build_csr()`, `build_csc()`,
-  `Coo.to_csr()`, and `Coo.to_csc()`). `build_csr() !` and `build_csc() !`
-  normalize without mutating the builder in strict order:
+  `Coo.to_csr()`, and `Coo.to_csc()`).   `build_csr() !` and `build_csc() !` normalize without mutating the builder
+  via degree counting, prefix sum, insertion-order scatter, and per-row/column
+  stable sorting ($O(\text{rows} + \text{nnz} + \sum_i d_i \log d_i)$ for CSR,
+  $O(\text{cols} + \text{nnz} + \sum_j d_j \log d_j)$ for CSC) in strict order:
   **(1)** resolve duplicates in insertion order, **(2)** validate aggregate
   finiteness under `nan_policy`, **(3)** apply `zero_drop` (`val == 0.0` for
   `.drop_exact_zero`, `|val| <= drop_tol` for `.drop_below_tol`).
 - **`Coo`**: explicit `(row, col, val)` triplet container with `rows()`,
   `cols()`, `nnz()`, `at_entry(i) !`, `is_sorted_row_major()`,
-  `has_duplicates()`, `to_csr(...) !`, `to_csc(...) !`,
-  `to_dense(dup, order) !`.
+  `has_duplicates()`, `to_csr(...) !`, `to_csc(...) !` (using the same
+  $O(\text{major} + \text{nnz} + \sum_i d_i \log d_i)$ counting + prefix-sum +
+  per-bucket stable sort normalization), `to_dense(dup, order) !`.
 - **`Csr`**: row-compressed matrix (`row_ptr`, `col_idx`, `values`) enforcing
   strictly ascending unique column indices per row and monotonic offsets
   (zero-entry `nnz == 0` matrices are valid and do not allocate entry buffers).
