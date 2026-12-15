@@ -33,6 +33,7 @@ pub const err_deadline_exceeded = 232017
 pub const err_nan_or_inf = 232018
 pub const err_allocation_failed = 232019
 pub const err_undirected_required = 232020
+pub const err_invalid_weight = 232021
 
 struct GraphIdCounter {
 mut:
@@ -357,18 +358,21 @@ fn checked_arc_cap(n_logical int, dir Directedness) !int {
 	return n_logical
 }
 
-fn alloc_csr_graph(gid u64, dir Directedness, n int, n_edges int, n_arcs int, has_neg bool, has_loops bool) !CsrGraph {
+fn alloc_csr_graph(gid u64, dir Directedness, n int, n_edges int, n_arcs int, has_neg bool, has_loops bool, has_non_finite bool, has_non_int bool, max_w f64) !CsrGraph {
 	mut g := CsrGraph{
-		gid:          gid
-		ver:          1
-		dir:          dir
-		n_nodes:      n
-		n_edges:      n_edges
-		n_arcs:       n_arcs
-		has_neg:      has_neg
-		has_loops:    has_loops
-		has_arc_bufs: n_arcs > 0
-		initialized:  true
+		gid:            gid
+		ver:            1
+		dir:            dir
+		n_nodes:        n
+		n_edges:        n_edges
+		n_arcs:         n_arcs
+		has_neg:        has_neg
+		has_loops:      has_loops
+		has_non_finite: has_non_finite
+		has_non_int:    has_non_int
+		max_w:          max_w
+		has_arc_bufs:   n_arcs > 0
+		initialized:    true
 	}
 	mut ok := false
 	defer {
@@ -416,7 +420,8 @@ pub fn (b &GraphBuilder) build() !CsrGraph {
 	gid := next_graph_id()!
 	n := b.cfg.node_count
 	if b.count == 0 {
-		g := alloc_csr_graph(gid, b.cfg.directedness, n, 0, 0, false, false)!
+		g := alloc_csr_graph(gid, b.cfg.directedness, n, 0, 0, false, false, false, false,
+			0.0)!
 		zero_int_buf(g.offsets)!
 		return g
 	}
@@ -494,7 +499,20 @@ pub fn (b &GraphBuilder) build() !CsrGraph {
 	}
 	mut has_neg := false
 	mut has_loops := false
+	mut has_non_finite := false
+	mut has_non_int := false
+	mut max_w := 0.0
 	for e in arcs {
+		if !math.is_finite(e.weight) {
+			has_non_finite = true
+		} else {
+			if e.weight != math.trunc(e.weight) {
+				has_non_int = true
+			}
+			if e.weight > max_w {
+				max_w = e.weight
+			}
+		}
 		if e.weight < 0.0 {
 			has_neg = true
 		}
@@ -507,7 +525,8 @@ pub fn (b &GraphBuilder) build() !CsrGraph {
 		off_tmp[i] += off_tmp[i - 1]
 	}
 
-	g := alloc_csr_graph(gid, b.cfg.directedness, n, n_edges, n_arcs, has_neg, has_loops)!
+	g := alloc_csr_graph(gid, b.cfg.directedness, n, n_edges, n_arcs, has_neg, has_loops,
+		has_non_finite, has_non_int, max_w)!
 	fill_csr_buffers(g.offsets, g.neighbors, g.weights, g.labels, n, off_tmp, arcs)!
 	return g
 }
@@ -526,20 +545,23 @@ pub fn (mut b GraphBuilder) destroy() {
 // Single owner; call `destroy()` idempotently under `-gc none`.
 pub struct CsrGraph {
 mut:
-	gid          u64
-	ver          u64
-	dir          Directedness
-	n_nodes      int
-	n_edges      int
-	n_arcs       int
-	has_neg      bool
-	has_loops    bool
-	offsets      memory.Buffer[int]
-	neighbors    memory.Buffer[int]
-	weights      memory.Buffer[f64]
-	labels       memory.Buffer[u32]
-	has_arc_bufs bool
-	initialized  bool
+	gid            u64
+	ver            u64
+	dir            Directedness
+	n_nodes        int
+	n_edges        int
+	n_arcs         int
+	has_neg        bool
+	has_loops      bool
+	has_non_finite bool
+	has_non_int    bool
+	max_w          f64
+	offsets        memory.Buffer[int]
+	neighbors      memory.Buffer[int]
+	weights        memory.Buffer[f64]
+	labels         memory.Buffer[u32]
+	has_arc_bufs   bool
+	initialized    bool
 }
 
 // is_valid reports whether g holds a live initialized CsrGraph.

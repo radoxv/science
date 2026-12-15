@@ -16,7 +16,7 @@ contract verification.
 | Law & oracle tests | `make test` (`*_laws_test.v`) | Pinned-seed differential/metamorphic checks against independent dense, analytical, exact-rational, and Floyd-Warshall oracles | Bounded pinned seeds, not formal proof |
 | Manual-memory sanitizers | `make lsan` | Zero leaks and zero UB under `-gc none` + GCC ASan/LSan/UBSan for every `*_test.v` and example | Executed paths only |
 | Static lint | `make lint` | Zero diagnostics under `vlint.toml` (`version = 2`, `--fail-on-warn --check-suppressions`) | Static heuristics configured in `vlint.toml` |
-| DRIFT contracts | `make drift-check`, `make drift-gate` | Schema validity, bridge observations, and contract mutant sensitivity across 5 contracts / 55 cases | Scoped to approved contract cases |
+| DRIFT contracts | `make drift-check`, `make drift-gate` | Schema validity, bridge observations, and contract mutant sensitivity across 5 contracts / 59 cases | Scoped to approved contract cases |
 
 ## Opt-in Countergreen Replay
 

@@ -149,34 +149,297 @@ pub fn (c &Coo) is_sorted_row_major() bool {
 	return true
 }
 
-fn sort_triplet_order(mut order []int, primary memory.View[int], secondary memory.View[int], n int) ! {
-	if n <= 1 {
+const row_insertion_sort_threshold = 32
+
+fn sort_row_ints(mut cols []int, start int, deg int, mut scratch []int) {
+	if deg <= 1 {
 		return
 	}
-	mut scratch := []int{len: n}
+	if deg <= row_insertion_sort_threshold {
+		for i := start + 1; i < start + deg; i++ {
+			k := cols[i]
+			mut j := i
+			for j > start && cols[j - 1] > k {
+				cols[j] = cols[j - 1]
+				j--
+			}
+			cols[j] = k
+		}
+		return
+	}
+	mut already_sorted := true
+	for i := start + 1; i < start + deg; i++ {
+		if cols[i - 1] > cols[i] {
+			already_sorted = false
+			break
+		}
+	}
+	if already_sorted {
+		return
+	}
+	run_size := 16
+	for base := 0; base < deg; base += run_size {
+		rem := deg - base
+		rlen := if run_size < rem { run_size } else { rem }
+		lo := start + base
+		hi := lo + rlen
+		for i := lo + 1; i < hi; i++ {
+			k := cols[i]
+			mut j := i
+			for j > lo && cols[j - 1] > k {
+				cols[j] = cols[j - 1]
+				j--
+			}
+			cols[j] = k
+		}
+	}
+	mut width := run_size
+	for width < deg {
+		mut left := 0
+		for left < deg {
+			rem := deg - left
+			if rem <= width {
+				for k := left; k < deg; k++ {
+					scratch[k] = cols[start + k]
+				}
+				break
+			}
+			mid := left + width
+			rem_after_mid := deg - mid
+			right := mid + if width < rem_after_mid { width } else { rem_after_mid }
+			mut i := left
+			mut j := mid
+			mut k := left
+			for i < mid && j < right {
+				if cols[start + i] <= cols[start + j] {
+					scratch[k] = cols[start + i]
+					i++
+				} else {
+					scratch[k] = cols[start + j]
+					j++
+				}
+				k++
+			}
+			for i < mid {
+				scratch[k] = cols[start + i]
+				i++
+				k++
+			}
+			for j < right {
+				scratch[k] = cols[start + j]
+				j++
+				k++
+			}
+			if right == deg {
+				break
+			}
+			left = right
+		}
+		for k := 0; k < deg; k++ {
+			cols[start + k] = scratch[k]
+		}
+		if width > deg / 2 {
+			break
+		}
+		width *= 2
+	}
+}
+
+fn sort_row_pairs_stable(mut minors []int, mut vals []f64, start int, deg int, mut scratch_min []int, mut scratch_val []f64) {
+	if deg <= 1 {
+		return
+	}
+	if deg <= row_insertion_sort_threshold {
+		for i := start + 1; i < start + deg; i++ {
+			km := minors[i]
+			kv := vals[i]
+			mut j := i
+			for j > start && minors[j - 1] > km {
+				minors[j] = minors[j - 1]
+				vals[j] = vals[j - 1]
+				j--
+			}
+			minors[j] = km
+			vals[j] = kv
+		}
+		return
+	}
+	mut already_sorted := true
+	for i := start + 1; i < start + deg; i++ {
+		if minors[i - 1] > minors[i] {
+			already_sorted = false
+			break
+		}
+	}
+	if already_sorted {
+		return
+	}
+	run_size := 16
+	for base := 0; base < deg; base += run_size {
+		rem := deg - base
+		rlen := if run_size < rem { run_size } else { rem }
+		lo := start + base
+		hi := lo + rlen
+		for i := lo + 1; i < hi; i++ {
+			km := minors[i]
+			kv := vals[i]
+			mut j := i
+			for j > lo && minors[j - 1] > km {
+				minors[j] = minors[j - 1]
+				vals[j] = vals[j - 1]
+				j--
+			}
+			minors[j] = km
+			vals[j] = kv
+		}
+	}
+	mut width := run_size
+	mut in_scratch := false
+	for width < deg {
+		mut left := 0
+		if !in_scratch {
+			for left < deg {
+				rem := deg - left
+				if rem <= width {
+					for k := left; k < deg; k++ {
+						scratch_min[k] = minors[start + k]
+						scratch_val[k] = vals[start + k]
+					}
+					break
+				}
+				mid := left + width
+				rem_after_mid := deg - mid
+				right := mid + if width < rem_after_mid { width } else { rem_after_mid }
+				mut i := left
+				mut j := mid
+				mut k := left
+				for i < mid && j < right {
+					if minors[start + i] <= minors[start + j] {
+						scratch_min[k] = minors[start + i]
+						scratch_val[k] = vals[start + i]
+						i++
+					} else {
+						scratch_min[k] = minors[start + j]
+						scratch_val[k] = vals[start + j]
+						j++
+					}
+					k++
+				}
+				for i < mid {
+					scratch_min[k] = minors[start + i]
+					scratch_val[k] = vals[start + i]
+					i++
+					k++
+				}
+				for j < right {
+					scratch_min[k] = minors[start + j]
+					scratch_val[k] = vals[start + j]
+					j++
+					k++
+				}
+				if right == deg {
+					break
+				}
+				left = right
+			}
+		} else {
+			for left < deg {
+				rem := deg - left
+				if rem <= width {
+					for k := left; k < deg; k++ {
+						minors[start + k] = scratch_min[k]
+						vals[start + k] = scratch_val[k]
+					}
+					break
+				}
+				mid := left + width
+				rem_after_mid := deg - mid
+				right := mid + if width < rem_after_mid { width } else { rem_after_mid }
+				mut i := left
+				mut j := mid
+				mut k := left
+				for i < mid && j < right {
+					if scratch_min[i] <= scratch_min[j] {
+						minors[start + k] = scratch_min[i]
+						vals[start + k] = scratch_val[i]
+						i++
+					} else {
+						minors[start + k] = scratch_min[j]
+						vals[start + k] = scratch_val[j]
+						j++
+					}
+					k++
+				}
+				for i < mid {
+					minors[start + k] = scratch_min[i]
+					vals[start + k] = scratch_val[i]
+					i++
+					k++
+				}
+				for j < right {
+					minors[start + k] = scratch_min[j]
+					vals[start + k] = scratch_val[j]
+					j++
+					k++
+				}
+				if right == deg {
+					break
+				}
+				left = right
+			}
+		}
+		in_scratch = !in_scratch
+		if width > deg / 2 {
+			break
+		}
+		width *= 2
+	}
+	if in_scratch {
+		for k := 0; k < deg; k++ {
+			minors[start + k] = scratch_min[k]
+			vals[start + k] = scratch_val[k]
+		}
+	}
+}
+
+fn has_duplicates_by_sort(rv memory.View[int], cv memory.View[int], n int) bool {
+	mut order := []int{len: n, init: index}
+	mut scratch := []int{len: n, init: 0}
 	defer {
-		unsafe { scratch.free() }
+		unsafe {
+			order.free()
+			scratch.free()
+		}
 	}
 	mut width := 1
 	for width < n {
-		for left := 0; left < n; left += 2 * width {
-			mid := if left + width < n { left + width } else { n }
-			right := if left + 2 * width < n { left + 2 * width } else { n }
+		mut left := 0
+		for left < n {
+			rem := n - left
+			if rem <= width {
+				for k := left; k < n; k++ {
+					scratch[k] = order[k]
+				}
+				break
+			}
+			mid := left + width
+			rem_after_mid := n - mid
+			right := mid + if width < rem_after_mid { width } else { rem_after_mid }
 			mut i := left
 			mut j := mid
 			mut k := left
 			for i < mid && j < right {
 				ai := order[i]
 				aj := order[j]
-				pi := primary.at(ai)!
-				pj := primary.at(aj)!
+				ri := rv.at(ai) or { return false }
+				rj := rv.at(aj) or { return false }
 				mut take_left := false
-				if pi < pj {
+				if ri < rj {
 					take_left = true
-				} else if pi == pj {
-					si := secondary.at(ai)!
-					sj := secondary.at(aj)!
-					if si < sj || (si == sj && ai < aj) {
+				} else if ri == rj {
+					ci := cv.at(ai) or { return false }
+					cj := cv.at(aj) or { return false }
+					if ci <= cj {
 						take_left = true
 					}
 				}
@@ -199,15 +462,37 @@ fn sort_triplet_order(mut order []int, primary memory.View[int], secondary memor
 				j++
 				k++
 			}
+			if right == n {
+				break
+			}
+			left = right
 		}
 		for idx := 0; idx < n; idx++ {
 			order[idx] = scratch[idx]
 		}
+		if width > n / 2 {
+			break
+		}
 		width *= 2
 	}
+	for i := 0; i + 1 < n; i++ {
+		a := order[i]
+		b := order[i + 1]
+		ra := rv.at(a) or { return false }
+		rb := rv.at(b) or { return false }
+		ca := cv.at(a) or { return false }
+		cb := cv.at(b) or { return false }
+		if ra == rb && ca == cb {
+			return true
+		}
+	}
+	return false
 }
 
 // has_duplicates reports whether c contains any repeated `(row, col)` coordinates.
+// Uses `O(rows + nnz + sum(d_i log d_i))` row-degree counting when `rows <= nnz`
+// (and `rows < max_int`), falling back to `O(nnz log nnz)` / `O(nnz)`-space
+// index sorting for hypersparse shapes so memory stays bounded by `O(nnz)`.
 pub fn (c &Coo) has_duplicates() bool {
 	if !c.is_valid() || c.count <= 1 || !c.has_bufs {
 		return false
@@ -224,22 +509,68 @@ pub fn (c &Coo) has_duplicates() bool {
 		}
 		return false
 	}
-	mut order := []int{len: c.count, init: index}
-	defer {
-		unsafe { order.free() }
-	}
 	rv := c.row_buf.as_view() or { return false }
 	cv := c.col_buf.as_view() or { return false }
-	sort_triplet_order(mut order, rv, cv, c.count) or { return false }
-	for i := 0; i + 1 < c.count; i++ {
-		a := order[i]
-		b := order[i + 1]
-		ra := rv.at(a) or { return false }
-		rb := rv.at(b) or { return false }
-		ca := cv.at(a) or { return false }
-		cb := cv.at(b) or { return false }
-		if ra == rb && ca == cb {
-			return true
+	if c.n_rows == max_int || c.n_rows > c.count {
+		return has_duplicates_by_sort(rv, cv, c.count)
+	}
+	mut counts := []int{len: c.n_rows + 1, init: 0}
+	defer {
+		unsafe { counts.free() }
+	}
+	for i := 0; i < c.count; i++ {
+		r := rv.at(i) or { return false }
+		if r < 0 || r >= c.n_rows {
+			return false
+		}
+		counts[r + 1]++
+	}
+	mut max_deg := 0
+	for r := 0; r < c.n_rows; r++ {
+		deg := counts[r + 1]
+		if deg > max_deg {
+			max_deg = deg
+		}
+		counts[r + 1] += counts[r]
+	}
+	if max_deg <= 1 {
+		return false
+	}
+	mut write_pos := []int{len: c.n_rows, init: 0}
+	mut scat_col := []int{len: c.count, init: 0}
+	scratch_len := if max_deg > row_insertion_sort_threshold { max_deg } else { 0 }
+	mut scratch := []int{len: scratch_len, init: 0}
+	defer {
+		unsafe {
+			write_pos.free()
+			scat_col.free()
+			if scratch.cap > 0 {
+				scratch.free()
+			}
+		}
+	}
+	for r := 0; r < c.n_rows; r++ {
+		write_pos[r] = counts[r]
+	}
+	for i := 0; i < c.count; i++ {
+		r := rv.at(i) or { return false }
+		col := cv.at(i) or { return false }
+		pos := write_pos[r]
+		scat_col[pos] = col
+		write_pos[r] = pos + 1
+	}
+	for r := 0; r < c.n_rows; r++ {
+		start := counts[r]
+		end := counts[r + 1]
+		deg := end - start
+		if deg <= 1 {
+			continue
+		}
+		sort_row_ints(mut scat_col, start, deg, mut scratch)
+		for i := start; i + 1 < end; i++ {
+			if scat_col[i] == scat_col[i + 1] {
+				return true
+			}
 		}
 	}
 	return false
@@ -260,10 +591,16 @@ fn validate_norm_policies(dup DuplicatePolicy, zero_drop ZeroDropPolicy, drop_to
 	}
 }
 
+// normalize_triplets_compressed converts coordinate triplets into sorted CSR/CSC
+// buffers in `O(major_dim + nnz + sum(d_i log d_i))` time via degree counting,
+// prefix sum, stable insertion-order scatter, and per-row/column stable sort.
 fn normalize_triplets_compressed(major_dim int, minor_dim int, major_view memory.View[int], minor_view memory.View[int], val_view memory.View[f64], count int, dup DuplicatePolicy, zero_drop ZeroDropPolicy, drop_tol f64, nan_policy kernels.NanPolicy) !(memory.Buffer[int], memory.Buffer[int], memory.Buffer[f64], int, bool) {
 	validate_norm_policies(dup, zero_drop, drop_tol, nan_policy)!
 	if major_dim <= 0 || minor_dim <= 0 {
 		return errors.new_literal(err_invalid_shape, .invalid_input, 'sparse matrix dimensions must be positive')
+	}
+	if major_dim == max_int {
+		return errors.new_literal(err_overflow, .invalid_input, 'sparse matrix dimension overflow')
 	}
 	mut ptr_buf := alloc_buf[int](major_dim + 1)!
 	mut ok := false
@@ -277,133 +614,177 @@ fn normalize_triplets_compressed(major_dim int, minor_dim int, major_view memory
 		return ptr_buf, memory.Buffer[int]{}, memory.Buffer[f64]{}, 0, false
 	}
 
-	mut order := []int{len: count, init: index}
+	mut counts := []int{len: major_dim + 1, init: 0}
 	defer {
-		unsafe { order.free() }
+		unsafe { counts.free() }
 	}
-	sort_triplet_order(mut order, major_view, minor_view, count)!
+	for i := 0; i < count; i++ {
+		maj := major_view.at(i)!
+		if maj < 0 || maj >= major_dim {
+			return errors.new_literal(err_out_of_bounds, .invalid_input, 'sparse major index out of bounds')
+		}
+		counts[maj + 1]++
+	}
+	mut max_deg := 0
+	for r := 0; r < major_dim; r++ {
+		deg := counts[r + 1]
+		if deg > max_deg {
+			max_deg = deg
+		}
+		counts[r + 1] += counts[r]
+	}
 
-	mut kept_major := []int{cap: count}
-	mut kept_minor := []int{cap: count}
-	mut kept_vals := []f64{cap: count}
+	mut write_pos := []int{len: major_dim, init: 0}
+	mut scat_minor := []int{len: count, init: 0}
+	mut scat_val := []f64{len: count, init: 0.0}
+	scratch_len := if max_deg > row_insertion_sort_threshold { max_deg } else { 0 }
+	mut scratch_minor := []int{len: scratch_len, init: 0}
+	mut scratch_val := []f64{len: scratch_len, init: 0.0}
 	defer {
 		unsafe {
-			kept_major.free()
-			kept_minor.free()
-			kept_vals.free()
+			write_pos.free()
+			scat_minor.free()
+			scat_val.free()
+			if scratch_minor.cap > 0 {
+				scratch_minor.free()
+			}
+			if scratch_val.cap > 0 {
+				scratch_val.free()
+			}
 		}
 	}
-
-	mut idx := 0
-	for idx < count {
-		first := order[idx]
-		maj := major_view.at(first)!
-		min := minor_view.at(first)!
-		mut end := idx + 1
-		for end < count {
-			nxt := order[end]
-			if major_view.at(nxt)! != maj || minor_view.at(nxt)! != min {
-				break
-			}
-			end++
+	for r := 0; r < major_dim; r++ {
+		write_pos[r] = counts[r]
+	}
+	// Scatter in ascending insertion index so equal-(major, minor) entries arrive
+	// in exact original order; per-row stable sort preserves that order.
+	for i := 0; i < count; i++ {
+		maj := major_view.at(i)!
+		min := minor_view.at(i)!
+		if min < 0 || min >= minor_dim {
+			return errors.new_literal(err_out_of_bounds, .invalid_input, 'sparse minor index out of bounds')
 		}
-		group_len := end - idx
-		mut agg_val := 0.0
-		match dup {
-			.reject {
-				if group_len > 1 {
-					return errors.new_literal(err_duplicate_entry, .conflict, 'duplicate entry under reject policy')
+		pos := write_pos[maj]
+		scat_minor[pos] = min
+		scat_val[pos] = val_view.at(i)!
+		write_pos[maj] = pos + 1
+	}
+
+	mut out_nnz := 0
+	ptr_buf.set(0, 0)!
+	for r := 0; r < major_dim; r++ {
+		row_start := counts[r]
+		row_end := counts[r + 1]
+		deg := row_end - row_start
+		if deg > 1 {
+			sort_row_pairs_stable(mut scat_minor, mut scat_val, row_start, deg, mut scratch_minor, mut
+				scratch_val)
+		}
+		mut idx := row_start
+		for idx < row_end {
+			min := scat_minor[idx]
+			mut end := idx + 1
+			for end < row_end && scat_minor[end] == min {
+				end++
+			}
+			group_len := end - idx
+			mut agg_val := 0.0
+			match dup {
+				.reject {
+					if group_len > 1 {
+						return errors.new_literal(err_duplicate_entry, .conflict, 'duplicate entry under reject policy')
+					}
+					agg_val = scat_val[idx]
 				}
-				agg_val = val_view.at(first)!
-			}
-			.replace {
-				agg_val = val_view.at(order[end - 1])!
-			}
-			.sum {
-				if group_len == 1 {
-					agg_val = val_view.at(first)!
-				} else {
-					mut acc := numeric.new_accumulator(nan_policy)!
-					for g := idx; g < end; g++ {
-						if _ := acc.add(val_view.at(order[g])!) {
-						} else {
-							code := errors.code_of(err)
-							errors.destroy_error(err)
-							if code == numeric.err_nan_or_inf {
-								return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite sum under reject policy')
+				.replace {
+					agg_val = scat_val[end - 1]
+				}
+				.sum {
+					if group_len == 1 {
+						agg_val = scat_val[idx]
+					} else {
+						mut acc := numeric.new_accumulator(nan_policy)!
+						for g := idx; g < end; g++ {
+							if _ := acc.add(scat_val[g]) {
+							} else {
+								code := errors.code_of(err)
+								errors.destroy_error(err)
+								if code == numeric.err_nan_or_inf {
+									return errors.new_literal(err_nan_or_inf, .invalid_input,
+										'non-finite sum under reject policy')
+								}
+								return errors.new_literal(err_overflow, .invalid_input,
+									'accumulator overflow')
 							}
-							return errors.new_literal(err_overflow, .invalid_input, 'accumulator overflow')
+						}
+						agg_val = acc.sum() or {
+							errors.destroy_error(err)
+							return errors.new_literal(err_nan_or_inf, .invalid_input,
+								'non-finite sum under reject policy')
 						}
 					}
-					agg_val = acc.sum() or {
-						errors.destroy_error(err)
-						return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite sum under reject policy')
+				}
+				.unset {
+					return errors.new_literal(err_invalid_policy, .invalid_input, 'unset duplicate policy')
+				}
+			}
+
+			if nan_policy == .reject && !math.is_finite(agg_val) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite normalized entry under reject policy')
+			}
+
+			mut drop := false
+			match zero_drop {
+				.keep {}
+				.drop_exact_zero {
+					if agg_val == 0.0 {
+						drop = true
 					}
 				}
-			}
-			.unset {
-				return errors.new_literal(err_invalid_policy, .invalid_input, 'unset duplicate policy')
-			}
-		}
-
-		if nan_policy == .reject && !math.is_finite(agg_val) {
-			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite normalized entry under reject policy')
-		}
-
-		mut drop := false
-		match zero_drop {
-			.keep {}
-			.drop_exact_zero {
-				if agg_val == 0.0 {
-					drop = true
+				.drop_below_tol {
+					if math.abs(agg_val) <= drop_tol {
+						drop = true
+					}
+				}
+				.unset {
+					return errors.new_literal(err_invalid_policy, .invalid_input, 'unset zero_drop policy')
 				}
 			}
-			.drop_below_tol {
-				if math.abs(agg_val) <= drop_tol {
-					drop = true
-				}
+			if !drop {
+				// Invariant: out_nnz <= idx because each consumed group of >= 1
+				// entry emits at most 1 compacted entry.
+				scat_minor[out_nnz] = min
+				scat_val[out_nnz] = agg_val
+				out_nnz++
 			}
-			.unset {
-				return errors.new_literal(err_invalid_policy, .invalid_input, 'unset zero_drop policy')
-			}
+			idx = end
 		}
-		if !drop {
-			kept_major << maj
-			kept_minor << min
-			kept_vals << agg_val
-		}
-		idx = end
+		ptr_buf.set(r + 1, out_nnz)!
 	}
 
-	nnz := kept_vals.len
-	if nnz == 0 {
+	if out_nnz == 0 {
 		ok = true
 		return ptr_buf, memory.Buffer[int]{}, memory.Buffer[f64]{}, 0, false
 	}
 
-	mut minor_buf := alloc_buf[int](nnz)!
+	mut minor_buf := alloc_buf[int](out_nnz)!
 	defer {
 		if !ok {
 			minor_buf.destroy()
 		}
 	}
-	mut val_buf := alloc_buf[f64](nnz)!
+	mut val_buf := alloc_buf[f64](out_nnz)!
 	defer {
 		if !ok {
 			val_buf.destroy()
 		}
 	}
-	for k := 0; k < nnz; k++ {
-		maj := kept_major[k]
-		ptr_buf.set(maj + 1, ptr_buf.at(maj + 1)! + 1)!
-		minor_buf.set(k, kept_minor[k])!
-		val_buf.set(k, kept_vals[k])!
-	}
-	for r := 0; r < major_dim; r++ {
-		ptr_buf.set(r + 1, ptr_buf.at(r + 1)! + ptr_buf.at(r)!)!
+	for k := 0; k < out_nnz; k++ {
+		minor_buf.set(k, scat_minor[k])!
+		val_buf.set(k, scat_val[k])!
 	}
 	ok = true
-	return ptr_buf, minor_buf, val_buf, nnz, true
+	return ptr_buf, minor_buf, val_buf, out_nnz, true
 }
 
 // to_csr normalizes c into a canonical sorted-index Csr matrix under explicit policies:

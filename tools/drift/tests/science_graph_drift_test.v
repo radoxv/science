@@ -2,6 +2,7 @@ module main
 
 import base.context as bctx
 import base.errors
+import base.resources
 import drift_v
 import graph
 import math
@@ -30,6 +31,38 @@ fn bits_fingerprint_int_slice(vals []int) string {
 		parts << '0x${u64(v):016x}'
 	}
 	return parts.join(',')
+}
+
+fn check_single_weight_err(w f64, cfg graph.ShortestPathConfig) !string {
+	bcfg := graph.GraphBuilderConfig{
+		node_count:       2
+		max_edges:        2
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .propagate
+	}
+	mut b := graph.new_graph_builder(bcfg)!
+	defer {
+		b.destroy()
+	}
+	b.add_edge(0, 1, w)!
+	mut g := b.build()!
+	defer {
+		g.destroy()
+	}
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	mut code := ''
+	if mut _ := g.shortest_path(&bg, g.node(0)!, g.node(1)!, cfg) {
+	} else {
+		code = '${errors.code_of(err)}'
+		errors.destroy_error(err)
+	}
+	return code
 }
 
 fn run_graph_case(mut ctx drift_v.DriftContext, case_id string) ! {
@@ -625,6 +658,243 @@ fn run_graph_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				dir_code.free()
 			}
 		}
+		'zero_one_bfs_valid_and_unreach' {
+			cfg_par := graph.GraphBuilderConfig{
+				node_count:       7
+				max_edges:        20
+				directedness:     .directed
+				duplicate_policy: .allow_parallel
+				self_loop_policy: .allow
+				weight_policy:    .non_negative_only
+				nan_policy:       .reject
+			}
+			mut b := graph.new_graph_builder(cfg_par)!
+			defer {
+				b.destroy()
+			}
+			b.add_edge(0, 2, 1.0)!
+			b.add_edge(0, 3, 1.0)!
+			b.add_edge(0, 4, 1.0)!
+			b.add_edge(0, 1, 0.0)!
+			b.add_edge(1, 2, 0.0)!
+			b.add_edge(2, 3, 0.0)!
+			b.add_edge(3, 4, 0.0)!
+			b.add_edge(4, 1, 0.0)!
+			b.add_edge(2, 3, 1.0)!
+			b.add_edge(4, 5, 1.0)!
+			mut g := b.build()!
+			defer {
+				g.destroy()
+			}
+			mut bg := bctx.background()
+			defer {
+				bg.destroy()
+			}
+			mut p01 := g.shortest_path(&bg, g.node(0)!, g.node(5)!, graph.strict_zero_one_bfs_config())!
+			mut pd := g.shortest_path(&bg, g.node(0)!, g.node(5)!, graph.strict_dijkstra_config())!
+			defer {
+				p01.destroy()
+				pd.destroy()
+			}
+			float_out = p01.total_cost()!
+			bool_out = float_out == pd.total_cost()!
+			mut path_nodes := []int{len: p01.len(), init: 0}
+			defer {
+				unsafe { path_nodes.free() }
+			}
+			_ = p01.copy_nodes_into(mut path_nodes)!
+			items = []f64{cap: path_nodes.len}
+			for v in path_nodes {
+				items << f64(v)
+			}
+			mut pu := g.shortest_path(&bg, g.node(0)!, g.node(6)!, graph.strict_zero_one_bfs_config())!
+			defer {
+				pu.destroy()
+			}
+			mut unreach_code := ''
+			if _ := pu.total_cost() {
+			} else {
+				unreach_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			text_out = 'unreach=${unreach_code}'
+			unsafe { unreach_code.free() }
+		}
+		'zero_one_bfs_reject_invalid' {
+			cfg01 := graph.strict_zero_one_bfs_config()
+			neg_code := check_single_weight_err(-1.0, cfg01)!
+			// Primary rejection observed directly from shortest_path on fractional weight 0.5
+			mut frac_code := ''
+			mut fb := graph.new_graph_builder(graph.strict_directed_builder_config(2,
+				2)!)!
+			defer {
+				fb.destroy()
+			}
+			fb.add_edge(0, 1, 0.5)!
+			mut fg := fb.build()!
+			defer {
+				fg.destroy()
+			}
+			mut bg := bctx.background()
+			defer {
+				bg.destroy()
+			}
+			if mut _ := fg.shortest_path(&bg, fg.node(0)!, fg.node(1)!, cfg01) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				frac_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			gt1_code := check_single_weight_err(2.0, cfg01)!
+			nan_code := check_single_weight_err(math.nan(), cfg01)!
+			mut mw_code := ''
+			bad_cfg := graph.ShortestPathConfig{
+				algorithm:       .zero_one_bfs
+				max_relaxations: resources.unlimited_limit()
+				max_weight:      1
+			}
+			if _ := bad_cfg.validate() {
+			} else {
+				mw_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			text_out = 'neg=${neg_code}|frac=${frac_code}|gt1=${gt1_code}|nan=${nan_code}|mw=${mw_code}'
+			unsafe {
+				neg_code.free()
+				frac_code.free()
+				gt1_code.free()
+				nan_code.free()
+				mw_code.free()
+			}
+		}
+		'dial_valid_wrap_and_w0' {
+			max_w := int(ctx.when_int(case_id, 'int_arg')!)
+			mut bg := bctx.background()
+			defer {
+				bg.destroy()
+			}
+			mut b0 := graph.new_graph_builder(graph.strict_directed_builder_config(3,
+				4)!)!
+			defer {
+				b0.destroy()
+			}
+			b0.add_edge(0, 1, 0.0)!
+			b0.add_edge(1, 2, 0.0)!
+			b0.add_edge(2, 0, 0.0)!
+			mut g0 := b0.build()!
+			defer {
+				g0.destroy()
+			}
+			mut p0 := g0.shortest_path(&bg, g0.node(0)!, g0.node(2)!, graph.strict_dial_config(0)!)!
+			defer {
+				p0.destroy()
+			}
+			c0 := p0.total_cost()!
+
+			mut b := graph.new_graph_builder(graph.strict_directed_builder_config(6, 10)!)!
+			defer {
+				b.destroy()
+			}
+			b.add_edge(0, 1, 3.0)!
+			b.add_edge(0, 2, 3.0)!
+			b.add_edge(0, 3, 1.0)!
+			b.add_edge(3, 1, 0.0)!
+			b.add_edge(1, 4, 3.0)!
+			b.add_edge(4, 5, 3.0)!
+			mut g := b.build()!
+			defer {
+				g.destroy()
+			}
+			mut pd := g.shortest_path(&bg, g.node(0)!, g.node(5)!, graph.strict_dial_config(max_w)!)!
+			mut pk := g.shortest_path(&bg, g.node(0)!, g.node(5)!, graph.strict_dijkstra_config())!
+			defer {
+				pd.destroy()
+				pk.destroy()
+			}
+			float_out = pd.total_cost()!
+			bool_out = float_out == pk.total_cost()! && c0 == 0.0
+			mut path_nodes := []int{len: pd.len(), init: 0}
+			defer {
+				unsafe { path_nodes.free() }
+			}
+			_ = pd.copy_nodes_into(mut path_nodes)!
+			items = []f64{cap: path_nodes.len}
+			for v in path_nodes {
+				items << f64(v)
+			}
+			text_out = 'w0_cost=${int(c0)}'
+		}
+		'dial_reject_invalid' {
+			mut unset_code := ''
+			unset_cfg := graph.ShortestPathConfig{
+				algorithm:       .dial_buckets
+				max_relaxations: resources.unlimited_limit()
+			}
+			if _ := unset_cfg.validate() {
+			} else {
+				unset_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut neg_mw_code := ''
+			if _ := graph.strict_dial_config(-1) {
+			} else {
+				neg_mw_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut cap_code := ''
+			if _ := graph.strict_dial_config(graph.max_dial_bucket_weight + 1) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				cap_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			cfg4 := graph.strict_dial_config(4)!
+			gt_mw_code := check_single_weight_err(5.0, cfg4)!
+			frac_code := check_single_weight_err(1.5, cfg4)!
+			neg_w_code := check_single_weight_err(-1.0, cfg4)!
+			nan_code := check_single_weight_err(math.nan(), cfg4)!
+
+			mut b := graph.new_graph_builder(graph.strict_directed_builder_config(3, 4)!)!
+			defer {
+				b.destroy()
+			}
+			b.add_edge(0, 1, 1.0)!
+			b.add_edge(1, 2, 1.0)!
+			mut g := b.build()!
+			defer {
+				g.destroy()
+			}
+			mut bg := bctx.background()
+			defer {
+				bg.destroy()
+			}
+			mut relax_code := ''
+			lim_cfg := graph.ShortestPathConfig{
+				algorithm:       .dial_buckets
+				max_relaxations: resources.finite_limit(1)
+				max_weight:      4
+			}
+			if mut _ := g.shortest_path(&bg, g.node(0)!, g.node(2)!, lim_cfg) {
+			} else {
+				relax_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			text_out = 'unset=${unset_code}|neg_mw=${neg_mw_code}|cap=${cap_code}|gt_mw=${gt_mw_code}|frac=${frac_code}|neg_w=${neg_w_code}|nan=${nan_code}|relax=${relax_code}'
+			unsafe {
+				unset_code.free()
+				neg_mw_code.free()
+				cap_code.free()
+				gt_mw_code.free()
+				frac_code.free()
+				neg_w_code.free()
+				nan_code.free()
+				relax_code.free()
+			}
+		}
 		else {
 			return error('unsupported science-graph operation: ${op}')
 		}
@@ -692,6 +962,10 @@ fn test_science_graph_contract() ! {
 		'topology-snapshot-graph-id-version-and-connectivity',
 		'cooperative-context-cancellation-and-deadline',
 		'unset-policy-zero-value-and-unreachable-fail-closed',
+		'zero-one-bfs-shortest-path-zero-cycle-and-unreachable',
+		'zero-one-bfs-rejects-invalid-weights-fail-closed',
+		'dial-buckets-shortest-path-wrap-and-zero-max-weight',
+		'dial-buckets-rejects-invalid-config-and-weights-fail-closed',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'science-graph'

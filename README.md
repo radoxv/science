@@ -123,7 +123,7 @@ submodules:
 | [Sparse](docs/modules/sparse.md) | `import science.sparse` | `Csr`, `Csc`, `Coo`, `SparseBuilder`, matrix-vector ops, `Preconditioner` (Identity, Jacobi, SSOR, ILU(0)) |
 | [Solvers](docs/modules/solvers.md) | `import science.solvers` | `LinearSolver` (CG, BiCGSTAB, GMRES), ODE `Integrator` (RK4, RK45, implicit Euler), 1D Poisson BVP, Augmented Lagrangian |
 | [Interval](docs/modules/interval.md) | `import science.interval` | Pure-value `Interval`, software-verified IEEE-754 EFT outward rounding, `Bound`, interval Newton step, `Uncertainty` |
-| [Graph](docs/modules/graph.md) | `import science.graph` | Static `CsrGraph`, BFS/Dijkstra/Bellman-Ford/DAG shortest paths, Kahn topological sort, Tarjan SCC, Hopcroft-Karp |
+| [Graph](docs/modules/graph.md) | `import science.graph` | Static `CsrGraph`, BFS/0-1 BFS/Dial/Dijkstra/Bellman-Ford/DAG shortest paths, Kahn topological sort, Tarjan SCC, Hopcroft-Karp |
 | [Experiments](docs/modules/experiments.md) | `import science.experiments` | `ExperimentSpec`, versioned `Seed`, `Artifact`, `ParameterSweep`, Welford `RunReport`, wall-clock-invariant `repro_digest` |
 
 ## Scope & Limits
@@ -142,8 +142,8 @@ submodules:
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 55
-cases, all owner-approved).
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 59
+cases).
 
 ```sh
 V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate

@@ -6,6 +6,15 @@ import base.resources
 import math
 import memory
 
+// max_dial_bucket_weight is the explicit hard ceiling on `ShortestPathConfig.max_weight`
+// for `.dial_buckets` (`W + 1` circular buckets, worst-case time `O(E + V * (W + 1))`,
+// classically `O(E + V * W)` for `W >= 1`).
+pub const max_dial_bucket_weight = 65536
+
+// max_exact_integer_distance is `2^53`, the largest integer path cost represented
+// without rounding loss in `Path.total_cost()` (`f64`).
+const max_exact_integer_distance = i64(1) << 53
+
 // ShortestPathAlgorithm selects the explicit shortest-path solver.
 // Zero value `.unset` fails closed.
 pub enum ShortestPathAlgorithm {
@@ -14,18 +23,23 @@ pub enum ShortestPathAlgorithm {
 	dijkstra
 	bellman_ford
 	dag_dp
+	zero_one_bfs
+	dial_buckets
 }
 
-// ShortestPathConfig configures the shortest-path algorithm and explicit
+// ShortestPathConfig configures the shortest-path algorithm, explicit
 // `base.resources.Limit` relaxation ceiling (`.finite_limit(n)` or `.unlimited_limit()`;
-// zero value `.unset` fails closed).
+// zero value `.unset` fails closed), and `max_weight` (`W`, required for `.dial_buckets`
+// with `0 <= W <= max_dial_bucket_weight`, forbidden for other algorithms).
 pub struct ShortestPathConfig {
 pub:
 	algorithm       ShortestPathAlgorithm
 	max_relaxations resources.Limit
+	max_weight      ?int
 }
 
-// validate verifies that `algorithm` and `max_relaxations` are explicitly configured.
+// validate verifies that `algorithm`, `max_relaxations`, and `max_weight` are explicitly
+// and consistently configured.
 pub fn (c ShortestPathConfig) validate() ! {
 	if c.algorithm == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset shortest path algorithm')
@@ -33,6 +47,19 @@ pub fn (c ShortestPathConfig) validate() ! {
 	c.max_relaxations.validate() or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset max_relaxations limit')
+	}
+	if c.algorithm == .dial_buckets {
+		mw := c.max_weight or {
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'dial_buckets requires explicit max_weight')
+		}
+		if mw < 0 {
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'dial_buckets max_weight must be non-negative')
+		}
+		if mw > max_dial_bucket_weight {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'dial_buckets max_weight exceeds max_dial_bucket_weight')
+		}
+	} else if c.max_weight != none {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'max_weight is only valid for dial_buckets')
 	}
 }
 
@@ -66,6 +93,29 @@ pub fn strict_bfs_config() ShortestPathConfig {
 		algorithm:       .bfs_unweighted
 		max_relaxations: resources.unlimited_limit()
 	}
+}
+
+// strict_zero_one_bfs_config returns a validated 0-1 BFS preset (`O(V + E)` using a
+// fixed preallocated circular deque; requires finite integer edge weights in `{0, 1}`).
+pub fn strict_zero_one_bfs_config() ShortestPathConfig {
+	return ShortestPathConfig{
+		algorithm:       .zero_one_bfs
+		max_relaxations: resources.unlimited_limit()
+	}
+}
+
+// strict_dial_config returns a validated Dial circular-bucket preset (`W + 1` circular
+// buckets, worst-case `O(E + V * (W + 1))` — classically `O(E + V * W)` for `W >= 1` —
+// where `W = max_weight`; requires finite integer edge weights in `[0, max_weight]`
+// with `0 <= max_weight <= max_dial_bucket_weight`).
+pub fn strict_dial_config(max_weight int) !ShortestPathConfig {
+	cfg := ShortestPathConfig{
+		algorithm:       .dial_buckets
+		max_relaxations: resources.unlimited_limit()
+		max_weight:      max_weight
+	}
+	cfg.validate()!
+	return cfg
 }
 
 // Path owns the algorithmic outcome, vertex sequence, and declared cost of a
@@ -286,8 +336,262 @@ fn build_unreachable_path(g &CsrGraph, algo ShortestPathAlgorithm, relaxed u64) 
 	}
 }
 
+fn validate_graph_small_int_weights(g &CsrGraph, max_w int) ! {
+	if g.has_non_finite {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite edge weight rejected')
+	}
+	if g.has_neg {
+		return errors.new_literal(err_negative_weight, .invalid_input, 'negative edge weight rejected')
+	}
+	if g.has_non_int {
+		return errors.new_literal(err_invalid_weight, .invalid_input, 'non-integer edge weight rejected')
+	}
+	if g.max_w > f64(max_w) {
+		return errors.new_literal(err_invalid_weight, .invalid_input, 'edge weight exceeds max_weight')
+	}
+}
+
+@[inline]
+fn decode_small_int_weight(w f64, max_w int) !int {
+	if math.is_nan(w) || math.is_inf(w, 0) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite edge weight rejected')
+	}
+	if w < 0.0 {
+		return errors.new_literal(err_negative_weight, .invalid_input, 'negative edge weight rejected')
+	}
+	if w > f64(max_w) {
+		return errors.new_literal(err_invalid_weight, .invalid_input, 'edge weight exceeds max_weight')
+	}
+	wi := int(w)
+	if f64(wi) != w {
+		return errors.new_literal(err_invalid_weight, .invalid_input, 'non-integer edge weight rejected')
+	}
+	return wi
+}
+
+@[inline]
+fn checked_add_exact_dist(cur i64, w i64, max_dist i64) !i64 {
+	if cur < 0 || w < 0 || cur > max_dist || w > max_dist - cur {
+		return errors.new_literal(err_overflow, .invalid_input, 'shortest path integer distance overflow')
+	}
+	return cur + w
+}
+
+fn (g &CsrGraph) shortest_path_zero_one_bfs(ctx &bctx.Context, s int, t int, cfg ShortestPathConfig) !Path {
+	validate_graph_small_int_weights(g, 1)!
+	// Each non-source vertex can be enqueued at most once at the back (d+1) and
+	// once at the front (d), so total pushes never exceed 2*V - 1 < 2*V.
+	deque_cap_u64 := memory.checked_mul_u64(u64(g.n_nodes), 2) or {
+		return errors.new_literal(err_overflow, .invalid_input, '0-1 bfs deque capacity overflow')
+	}
+	if deque_cap_u64 > u64(max_int) {
+		return errors.new_literal(err_overflow, .invalid_input, '0-1 bfs deque capacity overflow')
+	}
+	deque_cap := int(deque_cap_u64)
+
+	mut dist := []i64{len: g.n_nodes, init: max_i64}
+	mut parent := []int{len: g.n_nodes, init: -1}
+	mut settled := []bool{len: g.n_nodes, init: false}
+	mut deque := []int{len: deque_cap, init: 0}
+	defer {
+		unsafe {
+			dist.free()
+			parent.free()
+			settled.free()
+			deque.free()
+		}
+	}
+
+	dist[s] = 0
+	deque[0] = s
+	mut head := 0
+	mut tail := 1
+	if tail == deque_cap {
+		tail = 0
+	}
+	mut deque_len := 1
+	mut relaxed := u64(0)
+	has_relax_lim := cfg.max_relaxations.kind() == .finite
+	relax_lim := cfg.max_relaxations.value()
+
+	for deque_len > 0 {
+		u := deque[head]
+		head++
+		if head == deque_cap {
+			head = 0
+		}
+		deque_len--
+		check_ctx(ctx)!
+		if settled[u] {
+			continue
+		}
+		settled[u] = true
+		if u == t {
+			break
+		}
+		du := dist[u]
+		if g.has_arc_bufs {
+			start := g.offsets.at(u)!
+			end := g.offsets.at(u + 1)!
+			for e := start; e < end; e++ {
+				relaxed++
+				if has_relax_lim && relaxed > relax_lim {
+					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_relaxations limit exceeded')
+				}
+				v := g.neighbors.at(e)!
+				w := decode_small_int_weight(g.weights.at(e)!, 1)!
+				nd := checked_add_exact_dist(du, i64(w), max_exact_integer_distance)!
+				if nd < dist[v] {
+					if deque_len >= deque_cap {
+						return errors.new_literal(err_overflow, .invalid_input, '0-1 bfs deque capacity exceeded')
+					}
+					dist[v] = nd
+					parent[v] = u
+					if w == 0 {
+						head = if head == 0 { deque_cap - 1 } else { head - 1 }
+						deque[head] = v
+					} else {
+						deque[tail] = v
+						tail++
+						if tail == deque_cap {
+							tail = 0
+						}
+					}
+					deque_len++
+				}
+			}
+		}
+	}
+
+	dt := dist[t]
+	if dt == max_i64 {
+		return build_unreachable_path(g, .zero_one_bfs, relaxed)
+	}
+	return build_reachable_path(g, .zero_one_bfs, s, t, parent, f64(dt), relaxed)
+}
+
+fn (g &CsrGraph) shortest_path_dial_buckets(ctx &bctx.Context, s int, t int, cfg ShortestPathConfig, max_w int) !Path {
+	validate_graph_small_int_weights(g, max_w)!
+	num_buckets := max_w + 1
+
+	mut dist := []i64{len: g.n_nodes, init: max_i64}
+	mut parent := []int{len: g.n_nodes, init: -1}
+	mut bucket_of := []int{len: g.n_nodes, init: -1}
+	mut prev := []int{len: g.n_nodes, init: -1}
+	mut next := []int{len: g.n_nodes, init: -1}
+	mut head := []int{len: num_buckets, init: -1}
+	defer {
+		unsafe {
+			dist.free()
+			parent.free()
+			bucket_of.free()
+			prev.free()
+			next.free()
+			head.free()
+		}
+	}
+
+	dist[s] = 0
+	head[0] = s
+	bucket_of[s] = 0
+	mut queued := 1
+	mut cur_bucket := 0
+	mut relaxed := u64(0)
+	has_relax_lim := cfg.max_relaxations.kind() == .finite
+	relax_lim := cfg.max_relaxations.value()
+
+	for queued > 0 {
+		mut scanned := 0
+		for head[cur_bucket] == -1 {
+			cur_bucket++
+			if cur_bucket == num_buckets {
+				cur_bucket = 0
+			}
+			scanned++
+			if scanned >= num_buckets {
+				break
+			}
+		}
+		u := head[cur_bucket]
+		if u == -1 {
+			break
+		}
+		nu := next[u]
+		head[cur_bucket] = nu
+		if nu != -1 {
+			prev[nu] = -1
+		}
+		prev[u] = -1
+		next[u] = -1
+		bucket_of[u] = -1
+		queued--
+
+		check_ctx(ctx)!
+		if u == t {
+			break
+		}
+		du := dist[u]
+		if g.has_arc_bufs {
+			start := g.offsets.at(u)!
+			end := g.offsets.at(u + 1)!
+			for e := start; e < end; e++ {
+				relaxed++
+				if has_relax_lim && relaxed > relax_lim {
+					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_relaxations limit exceeded')
+				}
+				v := g.neighbors.at(e)!
+				w := decode_small_int_weight(g.weights.at(e)!, max_w)!
+				nd := checked_add_exact_dist(du, i64(w), max_exact_integer_distance)!
+				if nd < dist[v] {
+					old_b := bucket_of[v]
+					if old_b != -1 {
+						pv := prev[v]
+						nv := next[v]
+						if pv != -1 {
+							next[pv] = nv
+						} else {
+							head[old_b] = nv
+						}
+						if nv != -1 {
+							prev[nv] = pv
+						}
+						prev[v] = -1
+						next[v] = -1
+						bucket_of[v] = -1
+						queued--
+					}
+					dist[v] = nd
+					parent[v] = u
+					// Since cur_bucket == du % num_buckets and 0 <= w < num_buckets,
+					// (du + w) % num_buckets avoids 64-bit integer division.
+					mut nb := cur_bucket + w
+					if nb >= num_buckets {
+						nb -= num_buckets
+					}
+					oh := head[nb]
+					prev[v] = -1
+					next[v] = oh
+					if oh != -1 {
+						prev[oh] = v
+					}
+					head[nb] = v
+					bucket_of[v] = nb
+					queued++
+				}
+			}
+		}
+	}
+
+	dt := dist[t]
+	if dt == max_i64 {
+		return build_unreachable_path(g, .dial_buckets, relaxed)
+	}
+	return build_reachable_path(g, .dial_buckets, s, t, parent, f64(dt), relaxed)
+}
+
 // shortest_path computes a shortest path from `source` to `target` using `cfg`,
-// rejecting cross-graph NodeIds, negative weights in Dijkstra, source-reachable
+// rejecting cross-graph NodeIds, negative weights in Dijkstra / 0-1 BFS / Dial,
+// non-integer or out-of-range weights in 0-1 BFS / Dial, source-reachable
 // negative cycles in Bellman-Ford (disconnected unreachable negative cycles do not
 // invalidate a valid source->target path), and cycles in DAG DP. Checks cooperative `ctx`.
 pub fn (g &CsrGraph) shortest_path(ctx &bctx.Context, source NodeId, target NodeId, cfg ShortestPathConfig) !Path {
@@ -765,6 +1069,15 @@ pub fn (g &CsrGraph) shortest_path(ctx &bctx.Context, source NodeId, target Node
 			}
 			unsafe { parent.free() }
 			return res
+		}
+		.zero_one_bfs {
+			return g.shortest_path_zero_one_bfs(ctx, s, t, cfg)
+		}
+		.dial_buckets {
+			mw := cfg.max_weight or {
+				return errors.new_literal(err_invalid_policy, .invalid_input, 'dial_buckets requires explicit max_weight')
+			}
+			return g.shortest_path_dial_buckets(ctx, s, t, cfg, mw)
 		}
 		.unset {
 			return errors.new_literal(err_invalid_policy, .invalid_input, 'unset shortest path algorithm')

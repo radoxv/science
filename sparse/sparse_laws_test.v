@@ -1,5 +1,8 @@
 module sparse
 
+import base.errors
+import kernels
+import kernels.numeric
 import linalg
 import math
 
@@ -292,4 +295,365 @@ fn test_law_duplicate_permutation_and_preconditioner_identities() {
 	for i := 0; i < 3; i++ {
 		assert math.abs(dst_chk[i] - x[i]) < 1e-12
 	}
+}
+
+struct RefCompressed {
+	ptr    []int
+	minors []int
+	vals   []f64
+	has_dp bool
+}
+
+fn (mut r RefCompressed) free_all() {
+	unsafe {
+		r.ptr.free()
+		r.minors.free()
+		r.vals.free()
+	}
+}
+
+// Independent reference COO->CSR/CSC oracle sorting `(major, minor, orig_idx)`
+// directly without sharing any code with `normalize_triplets_compressed`.
+fn reference_coo_normalize(major_dim int, majors []int, minors []int, vals []f64, dup DuplicatePolicy, zero_drop ZeroDropPolicy, drop_tol f64, nan_policy kernels.NanPolicy) !RefCompressed {
+	n := majors.len
+	mut ord := []int{len: n, init: index}
+	defer {
+		unsafe { ord.free() }
+	}
+	// Simple O(n^2) insertion sort by (major, minor, orig_idx) as independent oracle
+	for i := 1; i < n; i++ {
+		key := ord[i]
+		kmaj := majors[key]
+		kmin := minors[key]
+		mut j := i
+		for j > 0 {
+			prev := ord[j - 1]
+			pmaj := majors[prev]
+			pmin := minors[prev]
+			if pmaj > kmaj || (pmaj == kmaj && (pmin > kmin || (pmin == kmin && prev > key))) {
+				ord[j] = prev
+				j--
+			} else {
+				break
+			}
+		}
+		ord[j] = key
+	}
+
+	mut ptr := []int{len: major_dim + 1, init: 0}
+	mut out_min := []int{cap: n}
+	mut out_val := []f64{cap: n}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe {
+				ptr.free()
+				out_min.free()
+				out_val.free()
+			}
+		}
+	}
+	mut has_dp := false
+	mut idx := 0
+	for idx < n {
+		first := ord[idx]
+		maj := majors[first]
+		min := minors[first]
+		mut end := idx + 1
+		for end < n && majors[ord[end]] == maj && minors[ord[end]] == min {
+			end++
+		}
+		glen := end - idx
+		if glen > 1 {
+			has_dp = true
+		}
+		mut agg := 0.0
+		match dup {
+			.reject {
+				if glen > 1 {
+					return errors.new_literal(err_duplicate_entry, .conflict, 'ref dup')
+				}
+				agg = vals[first]
+			}
+			.replace {
+				agg = vals[ord[end - 1]]
+			}
+			.sum {
+				if glen == 1 {
+					agg = vals[first]
+				} else {
+					mut acc := numeric.new_accumulator(nan_policy)!
+					for g := idx; g < end; g++ {
+						acc.add(vals[ord[g]])!
+					}
+					agg = acc.sum()!
+				}
+			}
+			.unset {
+				return errors.new_literal(err_invalid_policy, .invalid_input, 'ref unset')
+			}
+		}
+		if nan_policy == .reject && !math.is_finite(agg) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'ref nan')
+		}
+		mut drop := false
+		if zero_drop == .drop_exact_zero && agg == 0.0 {
+			drop = true
+		} else if zero_drop == .drop_below_tol && math.abs(agg) <= drop_tol {
+			drop = true
+		}
+		if !drop {
+			ptr[maj + 1]++
+			out_min << min
+			out_val << agg
+		}
+		idx = end
+	}
+	for r := 0; r < major_dim; r++ {
+		ptr[r + 1] += ptr[r]
+	}
+	ok = true
+	return RefCompressed{
+		ptr:    ptr
+		minors: out_min
+		vals:   out_val
+		has_dp: has_dp
+	}
+}
+
+fn f64_bits_match(a f64, b f64) bool {
+	if math.is_nan(a) && math.is_nan(b) {
+		return true
+	}
+	return math.f64_bits(a) == math.f64_bits(b)
+}
+
+fn verify_csr_matches_ref(csr &Csr, ref &RefCompressed) {
+	assert csr.nnz() == ref.vals.len
+	for r := 0; r <= csr.rows(); r++ {
+		got_p := csr.row_ptr.at(r) or { panic(err) }
+		assert got_p == ref.ptr[r]
+	}
+	if csr.nnz() > 0 {
+		for k := 0; k < csr.nnz(); k++ {
+			got_c := csr.col_idx.at(k) or { panic(err) }
+			got_v := csr.values.at(k) or { panic(err) }
+			assert got_c == ref.minors[k]
+			assert f64_bits_match(got_v, ref.vals[k])
+		}
+	}
+}
+
+fn verify_csc_matches_ref(csc &Csc, ref &RefCompressed) {
+	assert csc.nnz() == ref.vals.len
+	for col := 0; col <= csc.cols(); col++ {
+		got_p := csc.col_ptr.at(col) or { panic(err) }
+		assert got_p == ref.ptr[col]
+	}
+	if csc.nnz() > 0 {
+		for k := 0; k < csc.nnz(); k++ {
+			got_r := csc.row_idx.at(k) or { panic(err) }
+			got_v := csc.values.at(k) or { panic(err) }
+			assert got_r == ref.minors[k]
+			assert f64_bits_match(got_v, ref.vals[k])
+		}
+	}
+}
+
+fn run_coo_oracle_case_with_nan(rows int, cols int, r_idx []int, c_idx []int, vals []f64, nan_policy kernels.NanPolicy) {
+	mut coo := new_coo(rows, cols, r_idx, c_idx, vals, nan_policy) or { panic(err) }
+	defer {
+		coo.destroy()
+	}
+	dups := [DuplicatePolicy.sum, .replace, .reject]
+	drops := [ZeroDropPolicy.keep, .drop_exact_zero, .drop_below_tol]
+	defer {
+		unsafe {
+			dups.free()
+			drops.free()
+		}
+	}
+	for dup in dups {
+		for drop in drops {
+			tol := if drop == .drop_below_tol { 0.5 } else { 0.0 }
+			// CSR oracle
+			if mut ref_csr := reference_coo_normalize(rows, r_idx, c_idx, vals, dup, drop,
+				tol, nan_policy)
+			{
+				assert coo.has_duplicates() == ref_csr.has_dp
+				mut got_csr := coo.to_csr(dup, drop, tol, nan_policy) or { panic(err) }
+				verify_csr_matches_ref(&got_csr, &ref_csr)
+				got_csr.destroy()
+				ref_csr.free_all()
+			} else {
+				exp_code := errors.code_of(err)
+				errors.destroy_error(err)
+				if mut _ := coo.to_csr(dup, drop, tol, nan_policy) {
+					assert false
+				} else {
+					assert errors.code_of(err) == exp_code
+					errors.destroy_error(err)
+				}
+			}
+			// CSC oracle
+			if mut ref_csc := reference_coo_normalize(cols, c_idx, r_idx, vals, dup, drop,
+				tol, nan_policy)
+			{
+				mut got_csc := coo.to_csc(dup, drop, tol, nan_policy) or { panic(err) }
+				verify_csc_matches_ref(&got_csc, &ref_csc)
+				got_csc.destroy()
+				ref_csc.free_all()
+			} else {
+				exp_code := errors.code_of(err)
+				errors.destroy_error(err)
+				if mut _ := coo.to_csc(dup, drop, tol, nan_policy) {
+					assert false
+				} else {
+					assert errors.code_of(err) == exp_code
+					errors.destroy_error(err)
+				}
+			}
+		}
+	}
+}
+
+fn run_coo_oracle_case(rows int, cols int, r_idx []int, c_idx []int, vals []f64) {
+	run_coo_oracle_case_with_nan(rows, cols, r_idx, c_idx, vals, .reject)
+}
+
+fn test_law_coo_to_csr_and_csc_bit_exact_against_independent_oracle() {
+	mut rng := LcgState{
+		v: u64(0x13579bdf2468ace0)
+	}
+	// Diverse rectangular shapes including empty rows, skewed dense rows (> 32 entries), and duplicates
+	shapes := [
+		[1, 1, 0],
+		[5, 3, 25],
+		[3, 9, 40],
+		[8, 60, 120],
+		[6, 50, 95],
+	]
+	defer {
+		unsafe {
+			for s in shapes {
+				s.free()
+			}
+			shapes.free()
+		}
+	}
+	for idx, sh in shapes {
+		rows := sh[0]
+		cols := sh[1]
+		nnz := sh[2]
+		mut r_idx := []int{cap: nnz}
+		mut c_idx := []int{cap: nnz}
+		mut vals := []f64{cap: nnz}
+		for i := 0; i < nnz; i++ {
+			// Concentrate entries on row 1 for skewed dense-row shapes (idx >= 3)
+			mut r := int(rng.next() % u64(rows))
+			if idx >= 3 && (i % 5) != 0 {
+				r = 1
+			}
+			mut c := int(rng.next() % u64(cols))
+			// Inject exact duplicates every 4th entry
+			if i > 0 && (i % 4) == 0 {
+				prev := int(rng.next() % u64(i))
+				r = r_idx[prev]
+				c = c_idx[prev]
+			}
+			pick := int(rng.next() % 10)
+			v := match pick {
+				0 { 0.0 }
+				1 { -0.0 }
+				2 { 0.5 } // exact boundary for drop_tol == 0.5
+				3 { -0.5 }
+				4 { 0.25 }
+				5 { -0.25 }
+				else { f64(int(rng.next() % 17) - 8) * 0.25 }
+			}
+			r_idx << r
+			c_idx << c
+			vals << v
+		}
+		run_coo_oracle_case(rows, cols, r_idx, c_idx, vals)
+		unsafe {
+			r_idx.free()
+			c_idx.free()
+			vals.free()
+		}
+	}
+}
+
+fn test_law_coo_merge_degrees_order_sensitive_and_propagate_oracle() {
+	// 1. Exact transition degrees across insertion sort (<=32) and ping-pong merge sort
+	//    (odd & even passes: 33, 48, 64 -> 2 passes; 65, 128 -> 3 passes; 129 -> 4 passes)
+	//    exercised in BOTH CSR (single dense row) and CSC (transposed single dense col)
+	//    with order-sensitive non-dyadic values and duplicates spanning run boundaries.
+	degrees := [32, 33, 48, 64, 65, 128, 129]
+	defer {
+		unsafe { degrees.free() }
+	}
+	mut rng := LcgState{
+		v: u64(0xabcdef0123456789)
+	}
+	for deg in degrees {
+		mut r_row := []int{cap: deg}
+		mut c_row := []int{cap: deg}
+		mut v_row := []f64{cap: deg}
+		for i := 0; i < deg; i++ {
+			r_row << 1
+			// Unsorted columns with duplicates at indices spanning run boundaries (0, 15, 16, 31, 32, ...)
+			col := if (i % 7) == 0 {
+				(i / 7) % 5
+			} else {
+				(deg - 1 - i) % (deg / 2 + 1)
+			}
+			c_row << col
+			// Order-sensitive non-dyadic / large-dynamic-range values
+			v := match i % 6 {
+				0 { 1e16 }
+				1 { 0.1 }
+				2 { -1e16 }
+				3 { 0.2 }
+				4 { 1e-16 }
+				else { f64(int(rng.next() % 11) - 5) * 0.3 }
+			}
+			v_row << v
+		}
+		// Dense row (exercises CSR merge at exact `deg`)
+		run_coo_oracle_case(3, deg + 2, r_row, c_row, v_row)
+		// Transposed dense column (exercises CSC merge at exact `deg`)
+		run_coo_oracle_case(deg + 2, 3, c_row, r_row, v_row)
+		unsafe {
+			r_row.free()
+			c_row.free()
+			v_row.free()
+		}
+	}
+
+	// 2. Explicit order-sensitive .sum duplicate groups verifying insertion-order bit parity
+	or_r := [0, 0, 0, 0, 1, 1, 1, 1]
+	or_c := [0, 0, 0, 0, 1, 1, 1, 1]
+	or_v := [1e16, 0.1, 0.2, -1e16, 0.3, -0.3, 1e-17, 0.1]
+	defer {
+		unsafe {
+			or_r.free()
+			or_c.free()
+			or_v.free()
+		}
+	}
+	run_coo_oracle_case(2, 2, or_r, or_c, or_v)
+
+	// 3. nan_policy == .propagate differential sweep with NaN, +Inf, -Inf, -0.0, +0.0
+	pr_r := [1, 0, 1, 0, 2, 2, 0, 1, 2]
+	pr_c := [0, 1, 0, 1, 0, 0, 0, 1, 1]
+	pr_v := [math.nan(), math.inf(1), 1.0, math.inf(-1), -0.0, 0.0, -0.0, math.inf(1), 0.5]
+	defer {
+		unsafe {
+			pr_r.free()
+			pr_c.free()
+			pr_v.free()
+		}
+	}
+	run_coo_oracle_case_with_nan(3, 2, pr_r, pr_c, pr_v, .propagate)
 }

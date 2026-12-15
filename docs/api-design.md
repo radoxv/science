@@ -64,7 +64,7 @@ down with `base.errors.destroy_error(err)` so `-gc none` builds leak 0 bytes.
 | `science.sparse` | `230500..230999` | `230501..230514` (policy, uninitialized, shape, OOB, structure, duplicate, NaN/Inf, mismatch, overlap, singular pivot, limit, overflow, alloc, device) |
 | `science.solvers` | `231000..231499` | `231001..231014` (policy, uninitialized, problem, tolerance, shape, NaN/Inf, overlap, nil callback, callback failed, no solution, limit, overflow, alloc, singular) |
 | `science.interval` | `231500..231999` | `231501..231509` (policy, uninitialized, bounds, empty, div-by-zero, overflow, domain, method mismatch, length mismatch) |
-| `science.graph` | `232000..232499` | `232001..232020` (policy, uninitialized, invalid node, cross-graph node, edge, duplicate, self-loop, negative weight, negative cycle, cycle, directed required, not bipartite, unreachable, limit, overflow, canceled, deadline, NaN/Inf, alloc, undirected required) |
+| `science.graph` | `232000..232499` | `232001..232021` (policy, uninitialized, invalid node, cross-graph node, edge, duplicate, self-loop, negative weight, negative cycle, cycle, directed required, not bipartite, unreachable, limit, overflow, canceled, deadline, NaN/Inf, alloc, undirected required, invalid weight) |
 | `science.experiments` | `232500..232999` | `232501..232514` (policy, uninitialized, spec, seed, param, duplicate param, artifact, sweep, limit, overflow, NaN/Inf, nil callback, OOB, alloc) |
 
 ## API Review Checklist

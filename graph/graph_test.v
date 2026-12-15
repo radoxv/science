@@ -536,3 +536,454 @@ fn test_shortest_path_cost_overflow_and_builder_with_budget() ! {
 	b.destroy()
 	budget.destroy()
 }
+
+fn test_zero_one_bfs_and_dial_config_validation() ! {
+	// Dial requires explicit max_weight
+	missing_mw := ShortestPathConfig{
+		algorithm:       .dial_buckets
+		max_relaxations: resources.unlimited_limit()
+	}
+	if _ := missing_mw.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	// Negative max_weight rejected
+	if _ := strict_dial_config(-1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	// Exceeding hard cap rejected with err_limit_exceeded
+	if _ := strict_dial_config(max_dial_bucket_weight + 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	// Boundary values 0 and max_dial_bucket_weight accepted
+	cfg0 := strict_dial_config(0)!
+	assert cfg0.algorithm == .dial_buckets
+	cfg_max := strict_dial_config(max_dial_bucket_weight)!
+	assert cfg_max.algorithm == .dial_buckets
+
+	// Non-Dial algorithms reject explicit max_weight
+	bad_01 := ShortestPathConfig{
+		algorithm:       .zero_one_bfs
+		max_relaxations: resources.unlimited_limit()
+		max_weight:      1
+	}
+	if _ := bad_01.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	bad_dijk := ShortestPathConfig{
+		algorithm:       .dijkstra
+		max_relaxations: resources.unlimited_limit()
+		max_weight:      4
+	}
+	if _ := bad_dijk.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+}
+
+fn test_zero_one_bfs_repeated_relaxation_zero_cycles_and_errors() ! {
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	// Adversarial 0-1 graph forcing > V total deque pushes:
+	// 0 pushes 2,3,4,5 to back (w=1) and 1 to front (w=0); then 1->2->3->4->5 (w=0)
+	// relaxes all four to front while their stale copies stay in the back, plus 0-cycle 4->1.
+	cfg_par := GraphBuilderConfig{
+		node_count:       7
+		max_edges:        20
+		directedness:     .directed
+		duplicate_policy: .allow_parallel
+		self_loop_policy: .allow
+		weight_policy:    .non_negative_only
+		nan_policy:       .reject
+	}
+	mut b := new_graph_builder(cfg_par)!
+	defer {
+		b.destroy()
+	}
+	b.add_edge(0, 2, 1.0)!
+	b.add_edge(0, 3, 1.0)!
+	b.add_edge(0, 4, 1.0)!
+	b.add_edge(0, 5, 1.0)!
+	b.add_edge(0, 1, -0.0)! // -0.0 treated as integer 0
+	b.add_edge(1, 2, 0.0)!
+	b.add_edge(2, 3, 0.0)!
+	b.add_edge(3, 4, 0.0)!
+	b.add_edge(4, 5, 0.0)!
+	b.add_edge(4, 1, 0.0)! // 0-weight cycle
+	b.add_edge(2, 2, 0.0)! // 0-weight self-loop
+	b.add_edge(2, 3, 1.0)! // parallel worse edge
+	// Node 6 is unreachable
+	mut g := b.build()!
+	defer {
+		g.destroy()
+	}
+	n0 := g.node(0)!
+	n5 := g.node(5)!
+	n6 := g.node(6)!
+
+	mut p01 := g.shortest_path(&bg, n0, n5, strict_zero_one_bfs_config())!
+	assert p01.is_reachable()
+	assert p01.algorithm() == .zero_one_bfs
+	assert p01.total_cost()! == 0.0
+	assert p01.len() == 6
+	p01.destroy()
+	p01.destroy() // idempotent destroy
+
+	// Self query s == t
+	mut ps := g.shortest_path(&bg, n0, n0, strict_zero_one_bfs_config())!
+	assert ps.is_reachable() && ps.total_cost()! == 0.0 && ps.len() == 1
+	ps.destroy()
+
+	// Unreachable target
+	mut pu := g.shortest_path(&bg, n0, n6, strict_zero_one_bfs_config())!
+	assert !pu.is_reachable()
+	if _ := pu.total_cost() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_unreachable
+		errors.destroy_error(err)
+	}
+	pu.destroy()
+
+	// Edgeless graph
+	mut eb := new_graph_builder(strict_directed_builder_config(2, 2)!)!
+	defer {
+		eb.destroy()
+	}
+	mut eg := eb.build()!
+	defer {
+		eg.destroy()
+	}
+	mut ep0 := eg.shortest_path(&bg, eg.node(0)!, eg.node(0)!, strict_zero_one_bfs_config())!
+	assert ep0.is_reachable() && ep0.total_cost()! == 0.0
+	ep0.destroy()
+	mut ep1 := eg.shortest_path(&bg, eg.node(0)!, eg.node(1)!, strict_zero_one_bfs_config())!
+	assert !ep1.is_reachable()
+	ep1.destroy()
+
+	// Cross-graph NodeId rejected
+	if mut _ := g.shortest_path(&bg, eg.node(0)!, n5, strict_zero_one_bfs_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cross_graph_node
+		errors.destroy_error(err)
+	}
+	// Invalid NodeId{} rejected
+	if mut _ := g.shortest_path(&bg, NodeId{}, n5, strict_zero_one_bfs_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_node
+		errors.destroy_error(err)
+	}
+	// max_relaxations limit
+	lim_cfg := ShortestPathConfig{
+		algorithm:       .zero_one_bfs
+		max_relaxations: resources.finite_limit(2)
+	}
+	if mut _ := g.shortest_path(&bg, n0, n5, lim_cfg) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	// Context cancellation & deadline
+	mut cctx, mut ch := bctx.with_cancel_bounded(mut bg, 2, 2)!
+	ch.cancel()
+	if mut _ := g.shortest_path(&cctx, n0, n5, strict_zero_one_bfs_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+	ch.close()
+	cctx.destroy()
+	mut dctx, mut dh := bctx.with_deadline_bounded(mut bg, 1, 2, 2)!
+	if mut _ := g.shortest_path(&dctx, n0, n5, strict_zero_one_bfs_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		errors.destroy_error(err)
+	}
+	dh.close()
+	dctx.destroy()
+}
+
+fn check_weight_reject(w f64, cfg ShortestPathConfig, expected_code int) ! {
+	bcfg := GraphBuilderConfig{
+		node_count:       2
+		max_edges:        2
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .propagate
+	}
+	mut b := new_graph_builder(bcfg)!
+	defer {
+		b.destroy()
+	}
+	b.add_edge(0, 1, w)!
+	mut g := b.build()!
+	defer {
+		g.destroy()
+	}
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	if mut _ := g.shortest_path(&bg, g.node(0)!, g.node(1)!, cfg) {
+		assert false
+	} else {
+		assert errors.code_of(err) == expected_code
+		errors.destroy_error(err)
+	}
+}
+
+fn test_zero_one_bfs_and_dial_weight_rejections_and_overflow() ! {
+	cfg01 := strict_zero_one_bfs_config()
+	cfg_d8 := strict_dial_config(8)!
+	cfg_d0 := strict_dial_config(0)!
+
+	// Negative weights -> err_negative_weight
+	check_weight_reject(-1.0, cfg01, err_negative_weight)!
+	check_weight_reject(-0.5, cfg01, err_negative_weight)!
+	check_weight_reject(-1.0, cfg_d8, err_negative_weight)!
+	// Non-finite weights (NaN, +Inf, -Inf) -> err_nan_or_inf
+	check_weight_reject(math.nan(), cfg01, err_nan_or_inf)!
+	check_weight_reject(math.inf(1), cfg01, err_nan_or_inf)!
+	check_weight_reject(math.inf(-1), cfg01, err_nan_or_inf)!
+	check_weight_reject(math.nan(), cfg_d8, err_nan_or_inf)!
+	check_weight_reject(math.inf(-1), cfg_d8, err_nan_or_inf)!
+	// Non-integer weights -> err_invalid_weight
+	check_weight_reject(0.5, cfg01, err_invalid_weight)!
+	check_weight_reject(1.25, cfg_d8, err_invalid_weight)!
+	// Out-of-range integer weights (> 1 / > max_weight / huge finite float) -> err_invalid_weight
+	check_weight_reject(2.0, cfg01, err_invalid_weight)!
+	check_weight_reject(9.0, cfg_d8, err_invalid_weight)!
+	check_weight_reject(1.0, cfg_d0, err_invalid_weight)!
+	check_weight_reject(1e300, cfg_d8, err_invalid_weight)!
+
+	// Exact integer distance overflow boundaries (2^53 and max_i64)
+	assert (checked_add_exact_dist(max_exact_integer_distance - 1, 1, max_exact_integer_distance)!) == max_exact_integer_distance
+	assert (checked_add_exact_dist(max_exact_integer_distance, 0, max_exact_integer_distance)!) == max_exact_integer_distance
+	if _ := checked_add_exact_dist(max_exact_integer_distance, 1, max_exact_integer_distance) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	if _ := checked_add_exact_dist(max_i64, 1, max_exact_integer_distance) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	if _ := checked_add_exact_dist(max_exact_integer_distance - 5, 6, max_exact_integer_distance) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// Disconnected invalid weight still fails closed even on s == t, and mixed-invalid precedence holds
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	bcfg_mix := GraphBuilderConfig{
+		node_count:       4
+		max_edges:        8
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .propagate
+	}
+	mut bm := new_graph_builder(bcfg_mix)!
+	defer {
+		bm.destroy()
+	}
+	// Component 0->1 valid, disconnected 2->3 has fractional 0.5 -> s==t query (0->0) must reject
+	bm.add_edge(0, 1, 1.0)!
+	bm.add_edge(2, 3, 0.5)!
+	mut gm_frac := bm.build()!
+	defer {
+		gm_frac.destroy()
+	}
+	if mut _ := gm_frac.shortest_path(&bg, gm_frac.node(0)!, gm_frac.node(0)!, cfg01) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_weight
+		errors.destroy_error(err)
+	}
+	if mut _ := gm_frac.shortest_path(&bg, gm_frac.node(0)!, gm_frac.node(0)!, cfg_d8) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_weight
+		errors.destroy_error(err)
+	}
+	// Mixed -1.0 + 0.5 -> err_negative_weight takes precedence over err_invalid_weight
+	bm.add_edge(1, 0, -1.0)!
+	mut gm_neg := bm.build()!
+	defer {
+		gm_neg.destroy()
+	}
+	if mut _ := gm_neg.shortest_path(&bg, gm_neg.node(0)!, gm_neg.node(0)!, cfg_d8) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_negative_weight
+		errors.destroy_error(err)
+	}
+	// Mixed -Inf + -1.0 + 0.5 -> err_nan_or_inf takes precedence over err_negative_weight
+	bm.add_edge(3, 2, math.inf(-1))!
+	mut gm_inf := bm.build()!
+	defer {
+		gm_inf.destroy()
+	}
+	if mut _ := gm_inf.shortest_path(&bg, gm_inf.node(0)!, gm_inf.node(0)!, cfg_d8) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+}
+
+fn test_dial_buckets_wrap_around_w0_and_decrease_key() ! {
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	// W = 0 graph with 0-cycle and unreachable vertex
+	mut b0 := new_graph_builder(strict_directed_builder_config(4, 6)!)!
+	defer {
+		b0.destroy()
+	}
+	b0.add_edge(0, 1, 0.0)!
+	b0.add_edge(1, 2, 0.0)!
+	b0.add_edge(2, 0, 0.0)!
+	mut g0 := b0.build()!
+	defer {
+		g0.destroy()
+	}
+	cfg_w0 := strict_dial_config(0)!
+	mut p0 := g0.shortest_path(&bg, g0.node(0)!, g0.node(2)!, cfg_w0)!
+	assert p0.is_reachable() && p0.algorithm() == .dial_buckets && p0.total_cost()! == 0.0
+	p0.destroy()
+	mut p0u := g0.shortest_path(&bg, g0.node(0)!, g0.node(3)!, cfg_w0)!
+	assert !p0u.is_reachable()
+	p0u.destroy()
+
+	// W = 3 chain with > 8 circular wraps + all 4 intrusive bucket unlink positions:
+	// Bucket 3 receives 1,2,3 (head->tail: 3->2->1):
+	//   - node 4 (dist 1) relaxes ONLY 2 (middle unlink -> leaves 3->1)
+	//   - node 2 (dist 2) relaxes ONLY 3 (head unlink -> leaves singleton 1)
+	//   - node 3 (dist 2) relaxes ONLY 1 (singleton unlink -> bucket 3 empty)
+	// Bucket 3 also receives 6,7,8 (head->tail: 8->7->6->3->2->1):
+	//   - node 4 (dist 1) also relaxes 6 (tail of 8->7->6 sublist / middle of overall bucket 3)
+	mut b := new_graph_builder(GraphBuilderConfig{
+		node_count:       18
+		max_edges:        40
+		directedness:     .directed
+		duplicate_policy: .allow_parallel
+		self_loop_policy: .allow
+		weight_policy:    .non_negative_only
+		nan_policy:       .reject
+	})!
+	defer {
+		b.destroy()
+	}
+	// Group A in bucket 3: CSR visits neighbors 1, 2, 3 in ascending order -> list is 3->2->1
+	b.add_edge(0, 1, 3.0)!
+	b.add_edge(0, 2, 3.0)!
+	b.add_edge(0, 3, 3.0)!
+	// Node 4 at dist 1 unlinks middle (2); then 2 (dist 2) unlinks head (3); then 3 unlinks singleton (1)
+	b.add_edge(0, 4, 1.0)!
+	b.add_edge(4, 2, 1.0)!
+	b.add_edge(2, 3, 0.0)!
+	b.add_edge(3, 1, 0.0)!
+	// Group B in bucket 2 (after 1,2,3 settle): 1 -> 6,7,8 (w=3 -> bucket 1: 8->7->6),
+	// and 1 -> 5 (w=1 -> dist 3) unlinks tail (6) from bucket 1
+	b.add_edge(1, 6, 3.0)!
+	b.add_edge(1, 7, 3.0)!
+	b.add_edge(1, 8, 3.0)!
+	b.add_edge(1, 5, 1.0)!
+	b.add_edge(5, 6, 1.0)!
+	// Long tail 6 -> 9 -> 10 -> ... -> 17 with weight 3 each (multi-wrap >> W+1 = 4)
+	b.add_edge(6, 9, 3.0)!
+	b.add_edge(6, 9, 2.0)! // parallel better edge
+	b.add_edge(9, 9, 0.0)! // self-loop
+	for i := 9; i < 17; i++ {
+		b.add_edge(i, i + 1, 3.0)!
+	}
+	mut g := b.build()!
+	defer {
+		g.destroy()
+	}
+	n0 := g.node(0)!
+	n17 := g.node(17)!
+	mut pd := g.shortest_path(&bg, n0, n17, strict_dial_config(3)!)!
+	mut pk := g.shortest_path(&bg, n0, n17, strict_dijkstra_config())!
+	assert pd.is_reachable() && pk.is_reachable()
+	assert pd.total_cost()! == pk.total_cost()!
+	assert pd.total_cost()! == 30.0
+	pd.destroy()
+	pd.destroy()
+	pk.destroy()
+
+	// Execute at hard cap W = max_dial_bucket_weight (65536) with multi-wrap (> W+1)
+	mut bmax := new_graph_builder(strict_directed_builder_config(4, 4)!)!
+	defer {
+		bmax.destroy()
+	}
+	bmax.add_edge(0, 1, f64(max_dial_bucket_weight))!
+	bmax.add_edge(1, 2, f64(max_dial_bucket_weight))!
+	bmax.add_edge(2, 3, 1.0)!
+	mut gmax := bmax.build()!
+	defer {
+		gmax.destroy()
+	}
+	mut pmax := gmax.shortest_path(&bg, gmax.node(0)!, gmax.node(3)!, strict_dial_config(max_dial_bucket_weight)!)!
+	mut pmax_ref := gmax.shortest_path(&bg, gmax.node(0)!, gmax.node(3)!, strict_dijkstra_config())!
+	assert pmax.is_reachable() && pmax.total_cost()! == pmax_ref.total_cost()!
+	assert pmax.total_cost()! == f64(2 * max_dial_bucket_weight + 1)
+	pmax.destroy()
+	pmax_ref.destroy()
+
+	// max_relaxations & cancellation on Dial
+	lim_cfg := ShortestPathConfig{
+		algorithm:       .dial_buckets
+		max_relaxations: resources.finite_limit(3)
+		max_weight:      3
+	}
+	if mut _ := g.shortest_path(&bg, n0, n17, lim_cfg) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	mut cctx, mut ch := bctx.with_cancel_bounded(mut bg, 2, 2)!
+	ch.cancel()
+	if mut _ := g.shortest_path(&cctx, n0, n17, strict_dial_config(3)!) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+	ch.close()
+	cctx.destroy()
+}

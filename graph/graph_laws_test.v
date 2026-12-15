@@ -79,7 +79,7 @@ fn verify_path_valid(g &CsrGraph, p &Path, s int, t int, adj [][]f64) ! {
 }
 
 fn test_graph_error_code_range() {
-	assert err_invalid_policy >= 232000 && err_undirected_required <= 232499
+	assert err_invalid_policy >= 232000 && err_invalid_weight <= 232499
 }
 
 fn test_law_shortest_paths_match_floyd_warshall_oracle() ! {
@@ -387,6 +387,125 @@ fn test_law_bipartite_optimality() ! {
 	// Bipartite matching optimality vs independent bitmask DP on 4+4 bipartite graphs
 	for trial := 0; trial < 15; trial++ {
 		rng = run_bipartite_trial(&bg, rng)!
+	}
+	bg.destroy()
+}
+
+fn run_small_weight_oracle_trial(bg &bctx.Context, rng_in u64, n int, max_w int, is_undir bool) !u64 {
+	mut rng := rng_in
+	cfg := GraphBuilderConfig{
+		node_count:       n
+		max_edges:        n * n * 2
+		directedness:     if is_undir { Directedness.undirected } else { Directedness.directed }
+		duplicate_policy: .allow_parallel
+		self_loop_policy: .allow
+		weight_policy:    .non_negative_only
+		nan_policy:       .reject
+	}
+	mut b := new_graph_builder(cfg)!
+	mut adj := alloc_matrix(n)
+	defer {
+		free_matrix(mut adj)
+	}
+	// Plant an explicit 0-weight cycle among nodes 0..2 when n >= 4 to stress 0-cycles
+	if n >= 4 {
+		b.add_edge(0, 1, 0.0)!
+		b.add_edge(1, 2, 0.0)!
+		b.add_edge(2, 0, 0.0)!
+		adj[0][1] = 0.0
+		adj[1][2] = 0.0
+		adj[2][0] = 0.0
+		if is_undir {
+			adj[1][0] = 0.0
+			adj[2][1] = 0.0
+			adj[0][2] = 0.0
+		}
+	}
+	// Keep last node isolated on half the trials to exercise unreachable targets
+	active_n := if (rng & 1) == 0 && n >= 4 { n - 1 } else { n }
+	for i := 0; i < active_n; i++ {
+		for j := 0; j < active_n; j++ {
+			if is_undir && i > j {
+				continue
+			}
+			rng = lcg_next(rng)
+			if (rng % 100) < 35 {
+				w := f64(int((rng >> 8) % u64(max_w + 1)))
+				b.add_edge(i, j, w)!
+				if w < adj[i][j] {
+					adj[i][j] = w
+					if is_undir {
+						adj[j][i] = w
+					}
+				}
+				// Add a parallel edge 25% of the time with another valid weight
+				rng = lcg_next(rng)
+				if (rng % 4) == 0 {
+					w2 := f64(int((rng >> 8) % u64(max_w + 1)))
+					b.add_edge(i, j, w2)!
+					if w2 < adj[i][j] {
+						adj[i][j] = w2
+						if is_undir {
+							adj[j][i] = w2
+						}
+					}
+				}
+			}
+		}
+	}
+	mut g := b.build()!
+	b.destroy()
+	mut oracle := floyd_warshall_oracle(n, adj)
+	defer {
+		free_matrix(mut oracle)
+	}
+	dial_cfg := strict_dial_config(max_w)!
+	for s := 0; s < n; s++ {
+		for t := 0; t < n; t++ {
+			ns := g.node(s)!
+			nt := g.node(t)!
+			expected := oracle[s][t]
+			mut p_dij := g.shortest_path(bg, ns, nt, strict_dijkstra_config())!
+			mut p_dial := g.shortest_path(bg, ns, nt, dial_cfg)!
+			if math.is_inf(expected, 1) {
+				assert !p_dij.is_reachable()
+				assert !p_dial.is_reachable()
+			} else {
+				verify_path_valid(&g, &p_dij, s, t, adj)!
+				verify_path_valid(&g, &p_dial, s, t, adj)!
+				assert p_dij.total_cost()! == expected
+				assert p_dial.total_cost()! == expected
+			}
+			if max_w <= 1 {
+				mut p_01 := g.shortest_path(bg, ns, nt, strict_zero_one_bfs_config())!
+				if math.is_inf(expected, 1) {
+					assert !p_01.is_reachable()
+				} else {
+					verify_path_valid(&g, &p_01, s, t, adj)!
+					assert p_01.total_cost()! == expected
+				}
+				p_01.destroy()
+			}
+			p_dij.destroy()
+			p_dial.destroy()
+		}
+	}
+	g.destroy()
+	return rng
+}
+
+fn test_law_zero_one_bfs_and_dial_match_dijkstra_oracle() ! {
+	mut rng := u64(0xfeedface01234567)
+	mut bg := bctx.background()
+	weights := [0, 1, 16, 64]
+	defer {
+		unsafe { weights.free() }
+	}
+	for max_w in weights {
+		for trial := 0; trial < 8; trial++ {
+			is_undir := (trial % 2) == 1
+			rng = run_small_weight_oracle_trial(&bg, rng, 9, max_w, is_undir)!
+		}
 	}
 	bg.destroy()
 }
