@@ -198,7 +198,7 @@ then.items = [-11.0, -22.0]
 then.text_output = "dcfg=232001|sp_miss=232001|sp_other=232001|uninit=232002|xgraph=232004"
 
 [approval]
-behavior_ref = "dr2b:cb7fd5870024"
+behavior_ref = "dr2b:da30ed9e7570"
 assurance_ref = "dr2a:c1363a35f163"
 by = "Lukasz Radkiewicz"
-at = 2026-12-15T11:31:08Z
+at = 2026-12-16T15:06:38Z
