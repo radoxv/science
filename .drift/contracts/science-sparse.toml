@@ -166,7 +166,7 @@ then.items = [7.0, 8.0]
 then.text_output = "cfg=230501|cap=230511|uninit=230502|ovlp=230509|nan=230507"
 
 [approval]
-behavior_ref = "dr2b:596065c56bc3"
+behavior_ref = "dr2b:f759f32103d8"
 assurance_ref = "dr2a:ee9412655b09"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T23:38:44Z
+at = 2026-12-16T15:06:38Z
