@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "science-graph"
-intent = "Verify CsrGraph construction (including 0-edge graphs and fresh graph_id per rebuild), cross-graph NodeId rejection, Dijkstra/Bellman-Ford (source-reachable vs disconnected negative cycle)/DAG-DP/BFS/0-1 BFS/Dial circular-bucket shortest paths, Kahn topological sort, connected/weak/Tarjan SCC components, Hopcroft-Karp undirected bipartite matching (rejecting directed and odd-cycle graphs), FrontierPushOutcome bounded capacity and BFS overflow atomicity, Topology identity snapshot, cooperative cancellation/deadline, and fail-closed policies."
+intent = "Verify CsrGraph construction (including 0-edge graphs and fresh graph_id per rebuild), cross-graph NodeId rejection, Dijkstra/Bellman-Ford (source-reachable vs disconnected negative cycle)/DAG-DP/BFS/Beamer direction-optimizing BFS (with ReverseIndex, strict max_relaxations atomicity, and deterministic predecessor policy)/0-1 BFS/Dial circular-bucket shortest paths, Kahn topological sort, connected/weak/Tarjan SCC components, Hopcroft-Karp undirected bipartite matching (rejecting directed and odd-cycle graphs), FrontierPushOutcome bounded capacity and BFS overflow atomicity, Topology identity snapshot, cooperative cancellation/deadline, and fail-closed policies."
 
 [use]
 profile = "science-api@1"
@@ -13,8 +13,8 @@ indirect = "none"
 
 [bind]
 code = [
-  "graph/graph.v", "graph/frontier.v", "graph/paths.v", "graph/structure.v", "graph/matching.v",
-  "graph/graph_test.v", "graph/graph_laws_test.v",
+  "graph/graph.v", "graph/frontier.v", "graph/paths.v", "graph/bfs_do.v", "graph/structure.v",
+  "graph/matching.v", "graph/graph_test.v", "graph/graph_laws_test.v",
 ]
 
 [cases.builder-policies-and-edgeless-graph]
@@ -160,6 +160,42 @@ then.ok = false
 then.error_code = "232014"
 then.category = "limit_exceeded"
 then.text_output = "unset=232001|neg_mw=232001|cap=232014|gt_mw=232021|frac=232021|neg_w=232008|nan=232018|relax=232014"
+
+[cases.bfs-direction-optimizing-undirected-and-directed-reverse-parity]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "bfs_do_parity"
+when.int_arg = 2
+when.int_limit = 4
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 22
+then.items = [0.0, 1.0, 2.0, 3.0, -1.0]
+then.text_output = "bu_u=true|bu_d=true|fewer=true|pred=1"
+
+[cases.bfs-direction-optimizing-budget-limit-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "bfs_do_budget_atomic"
+when.int_limit = 3
+when.samples = [-9.0, -9.0, -9.0, -9.0, -9.0, -9.0]
+then.ok = false
+then.error_code = "232014"
+then.category = "limit_exceeded"
+then.items = [-9.0, -9.0, -9.0, -9.0, -9.0, -9.0]
+then.text_output = "dist=232014|sp=232014"
+
+[cases.bfs-direction-optimizing-config-and-cross-graph-reverse-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "bfs_do_fail_closed"
+when.samples = [-11.0, -22.0]
+then.ok = false
+then.error_code = "232004"
+then.category = "conflict"
+then.items = [-11.0, -22.0]
+then.text_output = "dcfg=232001|sp_miss=232001|sp_other=232001|uninit=232002|xgraph=232004"
 
 [approval]
 behavior_ref = "dr2b:cb7fd5870024"

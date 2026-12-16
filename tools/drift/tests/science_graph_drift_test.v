@@ -895,6 +895,246 @@ fn run_graph_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				relax_code.free()
 			}
 		}
+		'bfs_do_parity' {
+			alpha := int(ctx.when_int(case_id, 'int_arg')!)
+			beta := int(ctx.when_int(case_id, 'int_limit')!)
+			n := 23
+			mut bu := graph.new_graph_builder(graph.strict_undirected_builder_config(n,
+				400)!)!
+			mut bd := graph.new_graph_builder(graph.strict_directed_builder_config(n, 400)!)!
+			defer {
+				bu.destroy()
+				bd.destroy()
+			}
+			for u := 1; u <= 10; u++ {
+				bu.add_edge(0, u, 1.0)!
+				bd.add_edge(0, u, 1.0)!
+			}
+			for u := 1; u <= 10; u++ {
+				for v := u + 1; v <= 10; v++ {
+					bu.add_edge(u, v, 1.0)!
+					bd.add_edge(u, v, 1.0)!
+					bd.add_edge(v, u, 1.0)!
+				}
+				for w := 11; w <= 20; w++ {
+					bu.add_edge(u, w, 1.0)!
+					bd.add_edge(u, w, 1.0)!
+				}
+			}
+			bu.add_edge(20, 21, 1.0)!
+			bd.add_edge(20, 21, 1.0)!
+			mut gu := bu.build()!
+			mut gd := bd.build()!
+			mut bg := bctx.background()
+			mut rev := gd.build_reverse_index(&bg)!
+			mut fr := graph.new_frontier(n, n)!
+			mut d_td := []int{len: n, init: -1}
+			mut d_do := []int{len: n, init: -1}
+			mut d_rev := []int{len: n, init: -1}
+			defer {
+				gu.destroy()
+				gd.destroy()
+				rev.destroy()
+				fr.destroy()
+				bg.destroy()
+				unsafe {
+					d_td.free()
+					d_do.free()
+					d_rev.free()
+				}
+			}
+			frame_before = bits_fingerprint_int_slice(d_do)
+			dcfg := graph.BfsDirectionConfig{
+				alpha:           alpha
+				beta:            beta
+				max_relaxations: resources.unlimited_limit()
+			}
+			_ = gu.bfs_distances_into(&bg, gu.node(0)!, mut fr, mut d_td)!
+			rep_u := gu.bfs_distances_direction_optimizing_into(&bg, gu.node(0)!, mut d_do,
+				dcfg)!
+			rep_d := gd.bfs_distances_direction_optimizing_with_reverse_into(&bg, gd.node(0)!,
+				&rev, mut d_rev, dcfg)!
+			frame_after = bits_fingerprint_int_slice(d_do)
+			mut td_edges := u64(0)
+			mut eq := rep_u.reached_count == rep_d.reached_count
+			for i := 0; i < n; i++ {
+				if d_do[i] != d_td[i] || d_rev[i] != d_td[i] {
+					eq = false
+				}
+				if d_td[i] != -1 {
+					td_edges += u64(gd.out_degree(gd.node(i)!)!)
+				}
+			}
+			sp_cfg := graph.strict_bfs_direction_optimizing_config_with(alpha, beta, resources.unlimited_limit())!
+			mut p_do := gd.shortest_path_with_reverse(&bg, gd.node(0)!, gd.node(15)!,
+				&rev, sp_cfg)!
+			mut p_td := gd.shortest_path(&bg, gd.node(0)!, gd.node(15)!, graph.strict_bfs_config())!
+			defer {
+				p_do.destroy()
+				p_td.destroy()
+			}
+			pred := (p_do.node_at(1)!).index()
+			bool_out = eq && p_do.total_cost()! == p_td.total_cost()!
+			int_out = rep_u.reached_count
+			items = []f64{cap: 5}
+			items << f64(d_do[0])
+			items << f64(d_do[1])
+			items << f64(d_do[15])
+			items << f64(d_do[21])
+			items << f64(d_do[22])
+			bu_u := rep_u.bottom_up_levels > 0
+			bu_d := rep_d.bottom_up_levels > 0
+			fewer := rep_d.inspected_edges < td_edges
+			text_out = 'bu_u=${bu_u}|bu_d=${bu_d}|fewer=${fewer}|pred=${pred}'
+			observed_writes = ['dst']
+		}
+		'bfs_do_budget_atomic' {
+			lim := u64(ctx.when_int(case_id, 'int_limit')!)
+			samples := decode_f64_list_graph(ctx.when_any(case_id, 'samples')!)!
+			defer {
+				unsafe { samples.free() }
+			}
+			n := samples.len
+			mut b := graph.new_graph_builder(graph.strict_undirected_builder_config(n, 20)!)!
+			defer {
+				b.destroy()
+			}
+			for i := 0; i < n; i++ {
+				for j := i + 1; j < n; j++ {
+					b.add_edge(i, j, 1.0)!
+				}
+			}
+			mut g := b.build()!
+			mut bg := bctx.background()
+			mut dst := []int{cap: n}
+			defer {
+				g.destroy()
+				bg.destroy()
+				unsafe { dst.free() }
+			}
+			for v in samples {
+				dst << int(math.round(v))
+			}
+			frame_before = bits_fingerprint_int_slice(dst)
+			dcfg := graph.BfsDirectionConfig{
+				alpha:           2
+				beta:            4
+				max_relaxations: resources.finite_limit(lim)
+			}
+			mut dist_code := ''
+			if _ := g.bfs_distances_direction_optimizing_into(&bg, g.node(0)!, mut dst,
+				dcfg)
+			{
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				dist_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			frame_after = bits_fingerprint_int_slice(dst)
+			sp_cfg := graph.strict_bfs_direction_optimizing_config_with(2, 4, resources.finite_limit(1))!
+			mut sp_code := ''
+			if mut _ := g.shortest_path(&bg, g.node(0)!, g.node(n - 1)!, sp_cfg) {
+			} else {
+				sp_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			items = []f64{cap: dst.len}
+			for v in dst {
+				items << f64(v)
+			}
+			text_out = 'dist=${dist_code}|sp=${sp_code}'
+			unsafe {
+				dist_code.free()
+				sp_code.free()
+			}
+		}
+		'bfs_do_fail_closed' {
+			samples := decode_f64_list_graph(ctx.when_any(case_id, 'samples')!)!
+			defer {
+				unsafe { samples.free() }
+			}
+			mut dcfg_code := ''
+			if _ := (graph.BfsDirectionConfig{}).validate() {
+			} else {
+				dcfg_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut sp_miss := ''
+			miss_cfg := graph.ShortestPathConfig{
+				algorithm:       .bfs_direction_optimizing
+				max_relaxations: resources.unlimited_limit()
+			}
+			if _ := miss_cfg.validate() {
+			} else {
+				sp_miss = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut sp_other := ''
+			other_cfg := graph.ShortestPathConfig{
+				algorithm:       .bfs_unweighted
+				max_relaxations: resources.unlimited_limit()
+				bfs_alpha:       14
+			}
+			if _ := other_cfg.validate() {
+			} else {
+				sp_other = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut bg := bctx.background()
+			mut b := graph.new_graph_builder(graph.strict_directed_builder_config(2, 2)!)!
+			b.add_edge(0, 1, 1.0)!
+			mut g1 := b.build()!
+			mut g2 := b.build()!
+			mut rev2 := g2.build_reverse_index(&bg)!
+			mut dst := []int{cap: samples.len}
+			for v in samples {
+				dst << int(math.round(v))
+			}
+			defer {
+				b.destroy()
+				g1.destroy()
+				g2.destroy()
+				rev2.destroy()
+				bg.destroy()
+				unsafe { dst.free() }
+			}
+			frame_before = bits_fingerprint_int_slice(dst)
+			z_rev := graph.ReverseIndex{}
+			mut uninit_code := ''
+			if _ := g1.bfs_distances_direction_optimizing_with_reverse_into(&bg, g1.node(0)!,
+				&z_rev, mut dst, graph.strict_direction_optimizing_bfs_config())
+			{
+			} else {
+				uninit_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut xgraph_code := ''
+			if _ := g1.bfs_distances_direction_optimizing_with_reverse_into(&bg, g1.node(0)!,
+				&rev2, mut dst, graph.strict_direction_optimizing_bfs_config())
+			{
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				xgraph_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			frame_after = bits_fingerprint_int_slice(dst)
+			items = []f64{cap: dst.len}
+			for v in dst {
+				items << f64(v)
+			}
+			text_out = 'dcfg=${dcfg_code}|sp_miss=${sp_miss}|sp_other=${sp_other}|uninit=${uninit_code}|xgraph=${xgraph_code}'
+			unsafe {
+				dcfg_code.free()
+				sp_miss.free()
+				sp_other.free()
+				uninit_code.free()
+				xgraph_code.free()
+			}
+		}
 		else {
 			return error('unsupported science-graph operation: ${op}')
 		}
@@ -966,6 +1206,9 @@ fn test_science_graph_contract() ! {
 		'zero-one-bfs-rejects-invalid-weights-fail-closed',
 		'dial-buckets-shortest-path-wrap-and-zero-max-weight',
 		'dial-buckets-rejects-invalid-config-and-weights-fail-closed',
+		'bfs-direction-optimizing-undirected-and-directed-reverse-parity',
+		'bfs-direction-optimizing-budget-limit-error-atomic',
+		'bfs-direction-optimizing-config-and-cross-graph-reverse-fail-closed',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'science-graph'

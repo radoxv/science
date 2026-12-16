@@ -657,3 +657,245 @@ fn test_law_coo_merge_degrees_order_sensitive_and_propagate_oracle() {
 	}
 	run_coo_oracle_case_with_nan(3, 2, pr_r, pr_c, pr_v, .propagate)
 }
+
+fn verify_sell_matches_csr(csr &Csr, c_h int, sig int, x []f64, xt []f64, init_y []f64, init_yt []f64) {
+	scfg := strict_sell_config(c_h, sig) or { panic(err) }
+	mut sell := new_sell_from_csr(csr, scfg) or { panic(err) }
+	defer {
+		sell.destroy()
+	}
+	assert sell.rows() == csr.rows() && sell.cols() == csr.cols() && sell.nnz() == csr.nnz()
+	assert sell.padding_ratio() >= 1.0
+	assert sell.size_bytes() > 0
+
+	// Round-trip to_csr matches original Csr bit-for-bit
+	mut rt := sell.to_csr() or { panic(err) }
+	defer {
+		rt.destroy()
+	}
+	assert rt.rows() == csr.rows() && rt.cols() == csr.cols() && rt.nnz() == csr.nnz()
+	for r := 0; r <= csr.rows(); r++ {
+		assert (rt.row_ptr.at(r) or { panic(err) }) == (csr.row_ptr.at(r) or { panic(err) })
+	}
+	for k := 0; k < csr.nnz(); k++ {
+		assert (rt.col_idx.at(k) or { panic(err) }) == (csr.col_idx.at(k) or { panic(err) })
+		assert f64_bits_match(rt.values.at(k) or { panic(err) }, csr.values.at(k) or { panic(err) })
+	}
+
+	// Pointwise get parity on sampled coordinates
+	for r := 0; r < csr.rows(); r += if csr.rows() > 12 { csr.rows() / 12 } else { 1 } {
+		for c := 0; c < csr.cols(); c += if csr.cols() > 12 { csr.cols() / 12 } else { 1 } {
+			assert f64_bits_match(sell.get(r, c) or { panic(err) }, csr.get(r, c) or { panic(err) })
+		}
+	}
+
+	mut y_csr := []f64{len: csr.rows(), init: 0.0}
+	mut y_sell := []f64{len: csr.rows(), init: 0.0}
+	mut yt_csr := []f64{len: csr.cols(), init: 0.0}
+	mut yt_sell := []f64{len: csr.cols(), init: 0.0}
+	defer {
+		unsafe {
+			y_csr.free()
+			y_sell.free()
+			yt_csr.free()
+			yt_sell.free()
+		}
+	}
+	modes := [kernels.FpMode.strict, .approx]
+	alphas := [1.0, 2.25, -0.75]
+	betas := [0.0, -0.0, 0.5]
+	defer {
+		unsafe {
+			modes.free()
+			alphas.free()
+			betas.free()
+		}
+	}
+	for mode in modes {
+		for idx, alpha in alphas {
+			beta := betas[idx]
+			cfg := SpMvConfig{
+				fp_mode:      mode
+				nan_policy:   .reject
+				alias_policy: .forbid_overlap
+				alpha:        alpha
+				beta:         beta
+			}
+			for i := 0; i < csr.rows(); i++ {
+				y_csr[i] = init_y[i]
+				y_sell[i] = init_y[i]
+			}
+			csr.mul_vec_into(x, mut y_csr, cfg) or { panic(err) }
+			sell.mul_vec_into(x, mut y_sell, cfg) or { panic(err) }
+			for i := 0; i < csr.rows(); i++ {
+				assert f64_bits_match(y_sell[i], y_csr[i])
+			}
+
+			for i := 0; i < csr.cols(); i++ {
+				yt_csr[i] = init_yt[i]
+				yt_sell[i] = init_yt[i]
+			}
+			csr.mul_trans_vec_into(xt, mut yt_csr, cfg) or { panic(err) }
+			sell.mul_trans_vec_into(xt, mut yt_sell, cfg) or { panic(err) }
+			for i := 0; i < csr.cols(); i++ {
+				assert f64_bits_match(yt_sell[i], yt_csr[i])
+			}
+		}
+	}
+}
+
+fn test_law_sell_matrix_spmv_and_transpose_bit_exact_against_csr() {
+	mut rng := LcgState{
+		v: u64(0x2468ace013579bdf)
+	}
+	// Non-multiple-of-C shapes, rectangular shapes, empty rows, and heavy-tail power-law skew
+	shapes := [
+		[1, 1],
+		[3, 5],
+		[17, 13],
+		[37, 29],
+		[73, 73],
+	]
+	cs := [1, 4, 8, 16]
+	sigmas := [1, 8, 64]
+	defer {
+		unsafe {
+			for s in shapes {
+				s.free()
+			}
+			shapes.free()
+			cs.free()
+			sigmas.free()
+		}
+	}
+	for sh in shapes {
+		rows := sh[0]
+		cols := sh[1]
+		mut b := new_sparse_builder(BuilderConfig{
+			rows:             rows
+			cols:             cols
+			max_entries:      rows * cols + 8
+			duplicate_policy: .sum
+			zero_drop:        .drop_exact_zero
+			drop_tol:         0.0
+			nan_policy:       .reject
+		}) or { panic(err) }
+		for r := 0; r < rows; r++ {
+			// Inject empty rows and power-law heavy hubs
+			if rows > 3 && (r % 7 == 0) {
+				continue
+			}
+			mut deg := 1 + int(rng.next() % u64(if cols < 4 { cols } else { 4 }))
+			if r % 11 == 1 {
+				deg = cols
+			}
+			for _ in 0 .. deg {
+				c := int(rng.next() % u64(cols))
+				val := f64(int(rng.next() % 29) - 14) * 0.3
+				b.add(r, c, val) or { panic(err) }
+			}
+		}
+		mut csr := b.build_csr() or { panic(err) }
+		b.destroy()
+
+		mut x := []f64{len: cols, init: 0.0}
+		mut xt := []f64{len: rows, init: 0.0}
+		mut init_y := []f64{len: rows, init: 0.0}
+		mut init_yt := []f64{len: cols, init: 0.0}
+		for i := 0; i < cols; i++ {
+			x[i] = f64(int(rng.next() % 19) - 9) * 0.2
+			init_yt[i] = f64(int(rng.next() % 11) - 5) * 0.5
+		}
+		for i := 0; i < rows; i++ {
+			xt[i] = f64(int(rng.next() % 19) - 9) * 0.2
+			init_y[i] = f64(int(rng.next() % 11) - 5) * 0.5
+		}
+		for c_h in cs {
+			mut prev_beta := math.inf(1)
+			for sig in sigmas {
+				verify_sell_matches_csr(&csr, c_h, sig, x, xt, init_y, init_yt)
+				if rows == 73 && c_h == 8 && (sig == 1 || sig == 64) {
+					mut sm_check := new_sell_from_csr(&csr, strict_sell_config(c_h, sig) or {
+						panic(err)
+					}) or { panic(err) }
+					cur_beta := sm_check.padding_ratio()
+					sm_check.destroy()
+					if sig == 1 {
+						prev_beta = cur_beta
+					} else {
+						assert cur_beta <= prev_beta
+					}
+				}
+			}
+		}
+		unsafe {
+			x.free()
+			xt.free()
+			init_y.free()
+			init_yt.free()
+		}
+		csr.destroy()
+	}
+
+	// Differential .propagate sweep with NaN, +Inf, -Inf, -0.0, and smallest subnormal
+	// in both matrix values and x/dst across C=4,8 and sigma=1,64 (bit-exact vs Csr).
+	sub := math.smallest_non_zero_f64
+	p_rp := [0, 3, 4, 4, 6, 8, 9]
+	p_ci := [0, 1, 2, 1, 0, 2, 1, 2, 0]
+	p_va := [1.0, -0.0, sub, 5.0, math.inf(1), math.inf(-1), math.nan(), 2.0, -sub]
+	p_x := [math.nan(), 2.0, math.inf(1)]
+	p_y0 := [math.inf(-1), -0.0, 3.0, math.nan(), 1.0, sub]
+	mut py_csr := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+	mut py_sell := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+	p_cs := [4, 8]
+	p_sigs := [1, 64]
+	p_modes := [kernels.FpMode.strict, .approx]
+	p_betas := [0.0, -0.0, 0.5]
+	defer {
+		unsafe {
+			p_rp.free()
+			p_ci.free()
+			p_va.free()
+			p_x.free()
+			p_y0.free()
+			py_csr.free()
+			py_sell.free()
+			p_cs.free()
+			p_sigs.free()
+			p_modes.free()
+			p_betas.free()
+		}
+	}
+	mut p_csr := new_csr(6, 3, p_rp, p_ci, p_va, .propagate) or { panic(err) }
+	defer {
+		p_csr.destroy()
+	}
+	for ch in p_cs {
+		for sig in p_sigs {
+			mut p_sm := new_sell_from_csr(&p_csr, strict_sell_config(ch, sig) or { panic(err) }) or {
+				panic(err)
+			}
+			for mode in p_modes {
+				for beta in p_betas {
+					pcfg := SpMvConfig{
+						fp_mode:      mode
+						nan_policy:   .propagate
+						alias_policy: .forbid_overlap
+						alpha:        1.5
+						beta:         beta
+					}
+					for i := 0; i < 6; i++ {
+						py_csr[i] = p_y0[i]
+						py_sell[i] = p_y0[i]
+					}
+					p_csr.mul_vec_into(p_x, mut py_csr, pcfg) or { panic(err) }
+					p_sm.mul_vec_into(p_x, mut py_sell, pcfg) or { panic(err) }
+					for i := 0; i < 6; i++ {
+						assert f64_bits_match(py_sell[i], py_csr[i])
+					}
+				}
+			}
+			p_sm.destroy()
+		}
+	}
+}

@@ -713,3 +713,446 @@ fn test_coo_counting_prefix_sum_edge_cases() {
 	assert c_huge_dup.has_duplicates()
 	assert !c_huge_uniq.has_duplicates()
 }
+
+fn test_sell_config_validation_and_zero_value() {
+	// Zero-value and invalid SellConfig fail closed
+	if _ := (SellConfig{}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	if _ := strict_sell_config(0, 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	if _ := strict_sell_config(4, 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	if _ := strict_sell_config(max_sell_slice_height + 1, 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	// Boundary configs accepted
+	c1 := strict_sell_config(1, 1) or { panic(err) }
+	assert c1.slice_height == 1 && c1.sort_window == 1
+	cmax := strict_sell_config(max_sell_slice_height, 256) or { panic(err) }
+	assert cmax.slice_height == max_sell_slice_height
+
+	// Uninitialized Csr rejected by new_sell_from_csr
+	z_csr := Csr{}
+	if mut _ := new_sell_from_csr(&z_csr, c1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+
+	// Uninitialized SellMatrix fails closed on all operations
+	mut z_sell := SellMatrix{}
+	assert !z_sell.is_valid()
+	assert z_sell.rows() == 0 && z_sell.cols() == 0 && z_sell.nnz() == 0
+	assert z_sell.slice_height() == 0 && z_sell.sort_window() == 0
+	assert z_sell.slice_count() == 0 && z_sell.stored_slots() == 0
+	assert z_sell.padding_ratio() == 0.0 && z_sell.size_bytes() == 0
+	if _ := z_sell.get(0, 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	x1 := [1.0]
+	mut y1 := [0.0]
+	defer {
+		unsafe {
+			x1.free()
+			y1.free()
+		}
+	}
+	if _ := z_sell.mul_vec_into(x1, mut y1, strict_spmv_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if mut _ := z_sell.mul_vec(x1, strict_spmv_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if _ := z_sell.mul_trans_vec_into(x1, mut y1, strict_spmv_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if mut _ := z_sell.to_csr() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	z_sell.destroy()
+	z_sell.destroy()
+}
+
+fn test_sell_matrix_padding_safety_alpha_beta_and_atomicity() {
+	// 1. Zero-nnz rectangular 5x3 SellMatrix
+	rp0 := [0, 0, 0, 0, 0, 0]
+	ci0 := []int{}
+	v0 := []f64{}
+	x0 := [1.0, 2.0, 3.0]
+	mut y0 := [math.nan(), math.inf(1), -math.nan(), 4.0, 5.0]
+	defer {
+		unsafe {
+			rp0.free()
+			ci0.free()
+			v0.free()
+			x0.free()
+			y0.free()
+		}
+	}
+	mut csr0 := new_csr(5, 3, rp0, ci0, v0, .reject) or { panic(err) }
+	mut sell0 := new_sell_from_csr(&csr0, strict_sell_config(4, 64) or { panic(err) }) or {
+		panic(err)
+	}
+	defer {
+		csr0.destroy()
+		sell0.destroy()
+	}
+	assert sell0.is_valid() && sell0.nnz() == 0 && sell0.stored_slots() == 0
+	assert sell0.padding_ratio() == 1.0 && sell0.slice_count() == 2
+	assert (sell0.get(4, 2) or { panic(err) }) == 0.0
+	sell0.mul_vec_into(x0, mut y0, strict_spmv_config()) or { panic(err) }
+	for v in y0 {
+		assert v == 0.0
+	}
+	mut rt0 := sell0.to_csr() or { panic(err) }
+	defer {
+		rt0.destroy()
+	}
+	assert rt0.rows() == 5 && rt0.cols() == 3 && rt0.nnz() == 0
+
+	// 2. Padding slots NEVER multiplied by x (even with NaN / +Inf in x under .propagate):
+	// Row 0: cols [0, 1, 2], Row 1: col [1], Row 2: empty, Row 3: cols [0, 2], Row 4: col [1]
+	rp := [0, 3, 4, 4, 6, 7]
+	ci := [0, 1, 2, 1, 0, 2, 1]
+	va := [1.0, 2.0, 3.0, 5.0, 7.0, 11.0, 13.0]
+	x_nf := [math.nan(), 2.0, math.inf(1)]
+	mut y_csr := [0.0, 0.0, 0.0, 0.0, 0.0]
+	mut y_sell := [0.0, 0.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			rp.free()
+			ci.free()
+			va.free()
+			x_nf.free()
+			y_csr.free()
+			y_sell.free()
+		}
+	}
+	mut csr := new_csr(5, 3, rp, ci, va, .reject) or { panic(err) }
+	defer {
+		csr.destroy()
+	}
+	sigmas := [1, 4, 64]
+	cs := [4, 8, 16]
+	modes := [kernels.FpMode.strict, .approx]
+	defer {
+		unsafe {
+			sigmas.free()
+			cs.free()
+			modes.free()
+		}
+	}
+	for c_h in cs {
+		for sig in sigmas {
+			mut sm := new_sell_from_csr(&csr, strict_sell_config(c_h, sig) or { panic(err) }) or {
+				panic(err)
+			}
+			for mode in modes {
+				pcfg := SpMvConfig{
+					fp_mode:      mode
+					nan_policy:   .propagate
+					alias_policy: .forbid_overlap
+					alpha:        1.0
+					beta:         0.0
+				}
+				csr.mul_vec_into(x_nf, mut y_csr, pcfg) or { panic(err) }
+				sm.mul_vec_into(x_nf, mut y_sell, pcfg) or { panic(err) }
+				// Row 1 (val 5.0 * 2.0 = 10.0), Row 2 (empty -> 0.0), Row 4 (13.0 * 2.0 = 26.0)
+				// must stay exact finite numbers without NaN contamination from x_nf[0] or x_nf[2].
+				assert y_sell[1] == 10.0 && y_sell[2] == 0.0 && y_sell[4] == 26.0
+				assert math.is_nan(y_sell[0]) && math.is_nan(y_csr[0])
+				assert math.is_nan(y_sell[3]) && math.is_nan(y_csr[3])
+			}
+			sm.destroy()
+			sm.destroy() // idempotent
+		}
+	}
+
+	// 3. beta == -0.0 overwrites stale NaN; beta != 0 NaN & overlap & overflow fail atomically
+	rp2 := [0, 2, 3]
+	ci2 := [0, 1, 1]
+	v2 := [4.0, 1.0, 3.0]
+	x2 := [1.0, 2.0]
+	mut dst2 := [math.nan(), math.inf(-1)]
+	defer {
+		unsafe {
+			rp2.free()
+			ci2.free()
+			v2.free()
+			x2.free()
+			dst2.free()
+		}
+	}
+	mut c2 := new_csr(2, 2, rp2, ci2, v2, .reject) or { panic(err) }
+	mut s2 := new_sell_from_csr(&c2, strict_sell_config(4, 64) or { panic(err) }) or {
+		panic(err)
+	}
+	defer {
+		c2.destroy()
+		s2.destroy()
+	}
+	cfg_neg0 := SpMvConfig{
+		fp_mode:      .strict
+		nan_policy:   .reject
+		alias_policy: .forbid_overlap
+		alpha:        2.0
+		beta:         -0.0
+	}
+	s2.mul_vec_into(x2, mut dst2, cfg_neg0) or { panic(err) }
+	assert dst2[0] == 12.0 && dst2[1] == 12.0
+
+	// allow_overlap succeeds via staging tmp without corrupting x
+	mut ov_buf := [1.0, 2.0]
+	defer {
+		unsafe { ov_buf.free() }
+	}
+	cfg_allow := SpMvConfig{
+		fp_mode:      .strict
+		nan_policy:   .reject
+		alias_policy: .allow_overlap
+		alpha:        1.0
+		beta:         0.0
+	}
+	s2.mul_vec_into(ov_buf, mut ov_buf, cfg_allow) or { panic(err) }
+	assert ov_buf[0] == 6.0 && ov_buf[1] == 6.0
+
+	// forbid_overlap fails atomically leaving dst untouched
+	if _ := s2.mul_vec_into(ov_buf, mut ov_buf, strict_spmv_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overlap_denied
+		errors.destroy_error(err)
+	}
+	assert ov_buf[0] == 6.0 && ov_buf[1] == 6.0
+
+	// Non-finite product / overflow fails atomically leaving dst untouched
+	x_big := [1e308, 1e308]
+	mut dst_keep := [9.0, -5.0]
+	defer {
+		unsafe {
+			x_big.free()
+			dst_keep.free()
+		}
+	}
+	if _ := s2.mul_vec_into(x_big, mut dst_keep, strict_spmv_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert dst_keep[0] == 9.0 && dst_keep[1] == -5.0
+
+	// mul_vec returns owned Tensor[f64]
+	mut t_out := s2.mul_vec(x2, strict_spmv_config()) or { panic(err) }
+	defer {
+		t_out.destroy()
+	}
+	assert (t_out.at_1d(0) or { panic(err) }) == 6.0
+	assert (t_out.at_1d(1) or { panic(err) }) == 6.0
+
+	// Out-of-bounds get fails closed
+	if _ := s2.get(2, 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_out_of_bounds
+		errors.destroy_error(err)
+	}
+
+	// 4. Intermediate compensated overflow, signed zero/subnormal, stored non-finite with alpha=0,
+	//    and transpose overlap/late-row rollback across both C=4 and C=8 (generic strict).
+	p2_969 := math.ldexp(1.0, 969)
+	rp_ov := [0, 4]
+	ci_ov := [0, 1, 2, 3]
+	va_ov := [math.max_f64, p2_969, p2_969, -math.max_f64]
+	x_ov := [1.0, 1.0, 1.0, 1.0]
+	mut y_ov_c := [5.0]
+	mut y_ov_s := [5.0]
+	defer {
+		unsafe {
+			rp_ov.free()
+			ci_ov.free()
+			va_ov.free()
+			x_ov.free()
+			y_ov_c.free()
+			y_ov_s.free()
+		}
+	}
+	mut c_ov := new_csr(1, 4, rp_ov, ci_ov, va_ov, .reject) or { panic(err) }
+	defer {
+		c_ov.destroy()
+	}
+	// Verify Csr rejects intermediate compensated overflow, and SellMatrix matches across C=4 and C=8
+	if _ := c_ov.mul_vec_into(x_ov, mut y_ov_c, strict_spmv_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert y_ov_c[0] == 5.0
+	c_pair := [4, 8]
+	defer {
+		unsafe { c_pair.free() }
+	}
+	for ch in c_pair {
+		mut s_ov := new_sell_from_csr(&c_ov, strict_sell_config(ch, 1) or { panic(err) }) or {
+			panic(err)
+		}
+		if _ := s_ov.mul_vec_into(x_ov, mut y_ov_s, strict_spmv_config()) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_nan_or_inf
+			errors.destroy_error(err)
+		}
+		assert y_ov_s[0] == 5.0
+		s_ov.destroy()
+	}
+
+	// Signed -0.0 and smallest subnormal bit-exact parity against Csr
+	sub := math.smallest_non_zero_f64
+	rp_sub := [0, 2, 3]
+	ci_sub := [0, 1, 0]
+	va_sub := [-0.0, sub, -sub]
+	x_sub := [1.0, 1.0]
+	mut ys_c := [0.0, 0.0]
+	mut ys_s := [0.0, 0.0]
+	defer {
+		unsafe {
+			rp_sub.free()
+			ci_sub.free()
+			va_sub.free()
+			x_sub.free()
+			ys_c.free()
+			ys_s.free()
+		}
+	}
+	mut c_sub := new_csr(2, 2, rp_sub, ci_sub, va_sub, .reject) or { panic(err) }
+	defer {
+		c_sub.destroy()
+	}
+	for ch in c_pair {
+		mut s_sub := new_sell_from_csr(&c_sub, strict_sell_config(ch, 4) or { panic(err) }) or {
+			panic(err)
+		}
+		for mode in modes {
+			mcfg := SpMvConfig{
+				fp_mode:      mode
+				nan_policy:   .reject
+				alias_policy: .forbid_overlap
+				alpha:        1.0
+				beta:         0.0
+			}
+			c_sub.mul_vec_into(x_sub, mut ys_c, mcfg) or { panic(err) }
+			s_sub.mul_vec_into(x_sub, mut ys_s, mcfg) or { panic(err) }
+			assert math.f64_bits(ys_s[0]) == math.f64_bits(ys_c[0])
+			assert math.f64_bits(ys_s[1]) == math.f64_bits(ys_c[1])
+		}
+		s_sub.destroy()
+	}
+
+	// Stored NaN/+Inf/-Inf built under .propagate multiplied under .reject with alpha=0.0
+	rp_nf := [0, 1, 2, 3]
+	ci_nf := [0, 0, 0]
+	va_nf := [math.nan(), math.inf(1), math.inf(-1)]
+	x_one := [1.0]
+	mut y_nf_c := [3.0, 4.0, 5.0]
+	mut y_nf_s := [3.0, 4.0, 5.0]
+	defer {
+		unsafe {
+			rp_nf.free()
+			ci_nf.free()
+			va_nf.free()
+			x_one.free()
+			y_nf_c.free()
+			y_nf_s.free()
+		}
+	}
+	mut c_nf := new_csr(3, 1, rp_nf, ci_nf, va_nf, .propagate) or { panic(err) }
+	defer {
+		c_nf.destroy()
+	}
+	cfg_a0 := SpMvConfig{
+		fp_mode:      .strict
+		nan_policy:   .reject
+		alias_policy: .forbid_overlap
+		alpha:        0.0
+		beta:         0.0
+	}
+	if _ := c_nf.mul_vec_into(x_one, mut y_nf_c, cfg_a0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	for ch in c_pair {
+		mut s_nf := new_sell_from_csr(&c_nf, strict_sell_config(ch, 1) or { panic(err) }) or {
+			panic(err)
+		}
+		if _ := s_nf.mul_vec_into(x_one, mut y_nf_s, cfg_a0) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_nan_or_inf
+			errors.destroy_error(err)
+		}
+		assert y_nf_s[0] == 3.0 && y_nf_s[1] == 4.0 && y_nf_s[2] == 5.0
+		s_nf.destroy()
+	}
+
+	// Transpose overlap denied & late-row failure rollback atomicity
+	mut t_ovlp := [4.0, 5.0]
+	defer {
+		unsafe { t_ovlp.free() }
+	}
+	if _ := s2.mul_trans_vec_into(t_ovlp, mut t_ovlp, strict_spmv_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overlap_denied
+		errors.destroy_error(err)
+	}
+	assert t_ovlp[0] == 4.0 && t_ovlp[1] == 5.0
+	x_late := [1.0, 1e308]
+	mut dt_late := [11.0, 12.0]
+	defer {
+		unsafe {
+			x_late.free()
+			dt_late.free()
+		}
+	}
+	if _ := s2.mul_trans_vec_into(x_late, mut dt_late, strict_spmv_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert dt_late[0] == 11.0 && dt_late[1] == 12.0
+}

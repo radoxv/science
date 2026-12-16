@@ -1,6 +1,7 @@
 module graph
 
 import base.context as bctx
+import base.resources
 import math
 
 fn lcg_next(state u64) u64 {
@@ -508,4 +509,280 @@ fn test_law_zero_one_bfs_and_dial_match_dijkstra_oracle() ! {
 		}
 	}
 	bg.destroy()
+}
+
+fn verify_do_path_edges(g &CsrGraph, p &Path, s int, t int, d_td []int) ! {
+	plen := p.len()
+	assert plen == d_td[t] + 1
+	assert (p.node_at(0)!).index() == s
+	assert (p.node_at(plen - 1)!).index() == t
+	for k := 0; k + 1 < plen; k++ {
+		u_node := p.node_at(k)!
+		v_node := p.node_at(k + 1)!
+		has_e := g.has_edge(u_node, v_node)!
+		assert has_e
+		assert d_td[u_node.index()] == k
+		assert d_td[v_node.index()] == k + 1
+	}
+}
+
+fn verify_do_single_pair(bg &bctx.Context, g &CsrGraph, rev &ReverseIndex, s int, t int, d_td []int, sp_cfg ShortestPathConfig) ! {
+	ns := g.node(s)!
+	nt := g.node(t)!
+	mut p_td := g.shortest_path(bg, ns, nt, strict_bfs_config())!
+	mut p_do := g.shortest_path(bg, ns, nt, sp_cfg)!
+	mut p_dr := g.shortest_path_with_reverse(bg, ns, nt, rev, sp_cfg)!
+	td_reach := p_td.is_reachable()
+	do_reach := p_do.is_reachable()
+	dr_reach := p_dr.is_reachable()
+	assert do_reach == td_reach
+	assert dr_reach == td_reach
+	if td_reach {
+		exp_cost := p_td.total_cost()!
+		do_cost := p_do.total_cost()!
+		dr_cost := p_dr.total_cost()!
+		assert do_cost == exp_cost
+		assert dr_cost == exp_cost
+		assert int(exp_cost) == d_td[t]
+		verify_do_path_edges(g, &p_do, s, t, d_td)!
+		verify_do_path_edges(g, &p_dr, s, t, d_td)!
+	}
+	p_td.destroy()
+	p_do.destroy()
+	p_dr.destroy()
+}
+
+fn verify_do_bfs_parity_on_graph(bg &bctx.Context, g &CsrGraph, sources []int) ! {
+	n := g.node_count()
+	mut fr := new_frontier(n, n)!
+	mut d_td := []int{len: n, init: -1}
+	mut d_do := []int{len: n, init: -1}
+	mut d_rev := []int{len: n, init: -1}
+	mut rev := g.build_reverse_index(bg)!
+	defer {
+		fr.destroy()
+		rev.destroy()
+		unsafe {
+			d_td.free()
+			d_do.free()
+			d_rev.free()
+		}
+	}
+	alphas := [2, 6, 14]
+	betas := [4, 12, 24]
+	mut targets := [0, 0, 0]
+	defer {
+		unsafe {
+			alphas.free()
+			betas.free()
+			targets.free()
+		}
+	}
+	for s in sources {
+		ns := g.node(s)!
+		reached_td := g.bfs_distances_into(bg, ns, mut fr, mut d_td)!
+		targets[0] = s
+		targets[1] = (s + n / 3) % n
+		targets[2] = n - 1
+		for idx, alpha in alphas {
+			beta := betas[idx]
+			dcfg := BfsDirectionConfig{
+				alpha:           alpha
+				beta:            beta
+				max_relaxations: resources.unlimited_limit()
+			}
+			rep1 := g.bfs_distances_direction_optimizing_into(bg, ns, mut d_do, dcfg)!
+			rep2 := g.bfs_distances_direction_optimizing_with_reverse_into(bg, ns, &rev, mut
+				d_rev, dcfg)!
+			assert rep1.reached_count == reached_td
+			assert rep2.reached_count == reached_td
+			for i := 0; i < n; i++ {
+				assert d_do[i] == d_td[i]
+				assert d_rev[i] == d_td[i]
+			}
+			// Sample single-pair shortest paths (reachable & unreachable targets)
+			sp_cfg := strict_bfs_direction_optimizing_config_with(alpha, beta, resources.unlimited_limit())!
+			for t in targets {
+				verify_do_single_pair(bg, g, &rev, s, t, d_td, sp_cfg)!
+			}
+		}
+	}
+}
+
+fn test_law_direction_optimizing_bfs_matches_top_down_oracle() ! {
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	mut rng := u64(0x76543210fedcba98)
+	sources_small := [0, 37, 250]
+	dir_modes := [false, true]
+	defer {
+		unsafe {
+			sources_small.free()
+			dir_modes.free()
+		}
+	}
+
+	// 1. Power-law / RMAT-like (undirected & directed, 1024 nodes)
+	for is_dir in dir_modes {
+		n_pow2 := 10
+		n := 1 << n_pow2
+		m := n * 12
+		mut b := new_graph_builder(GraphBuilderConfig{
+			node_count:       n
+			max_edges:        m
+			directedness:     if is_dir { Directedness.directed } else { Directedness.undirected }
+			duplicate_policy: .keep_min_weight
+			self_loop_policy: .reject
+			weight_policy:    .non_negative_only
+			nan_policy:       .reject
+		})!
+		for _ in 0 .. m {
+			mut u := 0
+			mut v := 0
+			for bit := 0; bit < n_pow2; bit++ {
+				rng = lcg_next(rng)
+				p := int(rng % 100)
+				step := 1 << (n_pow2 - 1 - bit)
+				if p < 57 {
+				} else if p < 76 {
+					v += step
+				} else if p < 95 {
+					u += step
+				} else {
+					u += step
+					v += step
+				}
+			}
+			if u != v {
+				b.add_edge(u, v, 1.0)!
+			}
+		}
+		mut g := b.build()!
+		b.destroy()
+		verify_do_bfs_parity_on_graph(&bg, &g, sources_small)!
+		g.destroy()
+	}
+
+	// 2. Erdős–Rényi random (undirected & directed, 1000 nodes)
+	for is_dir in dir_modes {
+		n := 1000
+		m := 8000
+		mut b := new_graph_builder(GraphBuilderConfig{
+			node_count:       n
+			max_edges:        m
+			directedness:     if is_dir { Directedness.directed } else { Directedness.undirected }
+			duplicate_policy: .keep_min_weight
+			self_loop_policy: .reject
+			weight_policy:    .non_negative_only
+			nan_policy:       .reject
+		})!
+		for _ in 0 .. m {
+			rng = lcg_next(rng)
+			u := int(rng % u64(n))
+			rng = lcg_next(rng)
+			v := int(rng % u64(n))
+			if u != v {
+				b.add_edge(u, v, 1.0)!
+			}
+		}
+		mut g := b.build()!
+		b.destroy()
+		verify_do_bfs_parity_on_graph(&bg, &g, sources_small)!
+		g.destroy()
+	}
+
+	// 3. Small-world (Watts-Strogatz-like, 1000 nodes)
+	{
+		n := 1000
+		k_half := 6
+		mut b := new_graph_builder(GraphBuilderConfig{
+			node_count:       n
+			max_edges:        n * k_half
+			directedness:     .undirected
+			duplicate_policy: .keep_min_weight
+			self_loop_policy: .reject
+			weight_policy:    .non_negative_only
+			nan_policy:       .reject
+		})!
+		for u := 0; u < n; u++ {
+			for d := 1; d <= k_half; d++ {
+				mut v := (u + d) % n
+				rng = lcg_next(rng)
+				if (rng % 100) < 10 {
+					rng = lcg_next(rng)
+					v = int(rng % u64(n))
+				}
+				if u != v {
+					b.add_edge(u, v, 1.0)!
+				}
+			}
+		}
+		mut g := b.build()!
+		b.destroy()
+		verify_do_bfs_parity_on_graph(&bg, &g, sources_small)!
+		g.destroy()
+	}
+
+	// 4. High-diameter 2D Grid (32x32 = 1024 nodes)
+	{
+		side := 32
+		n := side * side
+		mut b := new_graph_builder(strict_undirected_builder_config(n, n * 2)!)!
+		for r := 0; r < side; r++ {
+			for c := 0; c < side; c++ {
+				u := r * side + c
+				if c + 1 < side {
+					b.add_edge(u, u + 1, 1.0)!
+				}
+				if r + 1 < side {
+					b.add_edge(u, u + side, 1.0)!
+				}
+			}
+		}
+		mut g := b.build()!
+		b.destroy()
+		verify_do_bfs_parity_on_graph(&bg, &g, sources_small)!
+		g.destroy()
+	}
+
+	// 5. Disconnected multi-component graph with parallel edges & self-loops
+	{
+		n := 300
+		mut b := new_graph_builder(GraphBuilderConfig{
+			node_count:       n
+			max_edges:        2000
+			directedness:     .undirected
+			duplicate_policy: .allow_parallel
+			self_loop_policy: .allow
+			weight_policy:    .non_negative_only
+			nan_policy:       .reject
+		})!
+		// Component A: dense cluster [0..120) with explicit self-loops & parallel edges,
+		// Component B: sparse [120..220), Isolated: [220..300)
+		b.add_edge(0, 0, 1.0)!
+		b.add_edge(5, 5, 1.0)!
+		b.add_edge(0, 1, 1.0)!
+		b.add_edge(0, 1, 1.0)!
+		b.add_edge(120, 120, 1.0)!
+		for _ in 0 .. 1200 {
+			rng = lcg_next(rng)
+			u := int(rng % 120)
+			rng = lcg_next(rng)
+			v := int(rng % 120)
+			b.add_edge(u, v, 1.0)!
+		}
+		for i := 120; i < 219; i++ {
+			b.add_edge(i, i + 1, 1.0)!
+		}
+		mut g := b.build()!
+		b.destroy()
+		srcs := [0, 120, 250]
+		defer {
+			unsafe { srcs.free() }
+		}
+		verify_do_bfs_parity_on_graph(&bg, &g, srcs)!
+		g.destroy()
+	}
 }

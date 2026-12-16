@@ -20,6 +20,12 @@ independent oracles that do not reuse production internals.
   reference COO normalizer verifies bit-for-bit `row_ptr`/`col_idx`/`values`
   and `col_ptr`/`row_idx`/`values` parity across rectangular, empty-row,
   dense-row, duplicate, `-0.0`, and `zero_drop` boundary cases.
+- **SELL-C-sigma differential oracle (`SellMatrix` vs `Csr`):** across
+  rectangular, non-multiple-of-`C`, empty-row, and skewed power-law matrices
+  for `C in {1, 4, 8, 16}` and `sigma in {1, 8, 64}`, `SellMatrix.mul_vec_into`,
+  `SellMatrix.mul_trans_vec_into`, `get`, and `to_csr()` match `Csr` bit-for-bit
+  under both `.strict` and `.approx`, with `padding_ratio >= 1.0` and zero
+  padding-slot multiplication under `.propagate` non-finite inputs.
 - **Preconditioner identity:** for diagonal SPD matrices, Jacobi and ILU(0)
   satisfy `M * apply(r) == r` to machine precision; SSOR satisfies symmetry for
   symmetric SPD `A` and `0 < omega < 2`.
@@ -76,6 +82,14 @@ independent oracles that do not reuse production internals.
   (`W = 0, 1, 16, 64`), Bellman-Ford (including negative weights), and DAG DP
   agree identically with independent reference oracles on reachability and
   shortest-path cost.
+- **Direction-optimizing BFS oracle (Beamer DO vs top-down BFS):** across
+  undirected and directed RMAT power-law, Erdos-Renyi, small-world, high-diameter
+  2D grid, and disconnected multi-component graphs with varying `(alpha, beta)`,
+  `bfs_distances_direction_optimizing_into` and
+  `bfs_distances_direction_optimizing_with_reverse_into` produce 100% identical
+  distance arrays against `bfs_distances_into`, and
+  `.bfs_direction_optimizing` shortest paths match `.bfs_unweighted` reachability
+  and exact hop cost with validated graph edges at every step.
 - **Path validity:** every reachable `Path` starts at `source`, ends at
   `target`, traverses existing graph edges, and has `total_cost` equal to the
   sum of traversed edge weights.
