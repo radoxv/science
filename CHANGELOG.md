@@ -4,6 +4,44 @@ All notable changes to `radoxv/science` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.0
+
+- Add additive `SELL-C-sigma` sparse matrix format (`SellMatrix`, `SellConfig`,
+  `strict_sell_config`, `max_sell_slice_height = 64`, `new_sell_from_csr`) to
+  `science.sparse` (`sparse/sell.v`), leaving `Csr` completely unchanged:
+  - Packs slices of `C` rows column-major with compact 32-bit `i32` column
+    indices and optional local descending row-length sorting across windows of
+    `sigma` rows (`sigma == 1` omits permutation buffers).
+  - Preserves ascending intra-row column order and skips all padding slots
+    (never computing `0.0 * x` on padded lanes), delivering bit-exact
+    `mul_vec_into` / `mul_vec` / `mul_trans_vec_into` parity against `Csr`
+    across both `.strict` and `.approx` modes and `.reject` / `.propagate` NaN
+    policies, plus `get`, `to_csr`, `padding_ratio`, `stored_slots`,
+    `size_bytes`, and idempotent `-gc none` `destroy()`.
+- Add Beamer direction-optimizing BFS and reusable incoming-adjacency indexing
+  to `science.graph` (`graph/bfs_do.v`, `graph/paths.v`):
+  - `BfsDirectionConfig` (`validate()`, `strict_direction_optimizing_bfs_config()`),
+    `BfsReport`, and graph-scoped `ReverseIndex` (`CsrGraph.build_reverse_index`,
+    `in_degree`, idempotent `destroy()`, fail-closed cross-graph validation).
+  - All-vertices `CsrGraph.bfs_distances_direction_optimizing_into` and
+    `CsrGraph.bfs_distances_direction_optimizing_with_reverse_into` with
+    overflow-free Beamer switching (`m_f > m_u / alpha` on strictly growing
+    frontiers, `n_f * beta < n` on non-growing frontiers), lazy bitmap and
+    directed reverse-index allocation (zero extra overhead on high-diameter
+    grids and undirected graphs), error-atomic `dst` staging, cooperative `ctx`
+    cancellation, and strict `max_relaxations` enforcement across both
+    top-down and bottom-up phases.
+  - Single-pair `ShortestPathAlgorithm.bfs_direction_optimizing`
+    (`strict_bfs_direction_optimizing_config()`,
+    `strict_bfs_direction_optimizing_config_with(...)`, and
+    `CsrGraph.shortest_path_with_reverse`) with target-first bottom-up probing
+    and deterministic minimum-index bottom-up predecessor policy.
+- Add differential oracle law suites (`SellMatrix` bit-exact parity vs `Csr`;
+  direction-optimizing BFS distance & path parity vs top-down BFS across RMAT,
+  Erdos-Renyi, small-world, 2D grid, and disconnected graphs) and extend
+  `.drift/contracts/science-sparse.toml` (+3 cases) and
+  `.drift/contracts/science-graph.toml` (+3 cases) to 5 contracts / 65 cases.
+
 ## 0.2.0
 
 - Add small-integer shortest-path solvers to `science.graph`:

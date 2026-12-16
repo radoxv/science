@@ -576,6 +576,229 @@ fn run_sparse_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				limit_code.free()
 			}
 		}
+		'sell_spmv_transpose_parity' {
+			c_h := int(ctx.when_int(case_id, 'int_arg')!)
+			sig := int(ctx.when_int(case_id, 'int_limit')!)
+			alpha := decode_f64_when_sparse(ctx, case_id, 'float_input')!
+			beta := decode_f64_when_sparse(ctx, case_id, 'float_arg')!
+			// 5x3 matrix with varying row lengths (3, 1, 0, 2, 1)
+			rp := [0, 3, 4, 4, 6, 7]
+			ci := [0, 1, 2, 1, 0, 2, 1]
+			va := [1.0, 2.0, 3.0, 5.0, 7.0, 11.0, 13.0]
+			x := [1.0, 2.0, 3.0]
+			xt := [1.0, 2.0, 3.0, 4.0, 5.0]
+			mut dst_csr := [2.0, 4.0, 6.0, 8.0, 10.0]
+			mut dst_sell := [2.0, 4.0, 6.0, 8.0, 10.0]
+			mut dst_s1 := [math.nan(), math.inf(1), -math.nan(), 0.0, 0.0]
+			mut dst_c1 := [0.0, 0.0, 0.0, 0.0, 0.0]
+			mut dt_csr := [0.0, 0.0, 0.0]
+			mut dt_sell := [0.0, 0.0, 0.0]
+			defer {
+				unsafe {
+					rp.free()
+					ci.free()
+					va.free()
+					x.free()
+					xt.free()
+					dst_csr.free()
+					dst_sell.free()
+					dst_s1.free()
+					dst_c1.free()
+					dt_csr.free()
+					dt_sell.free()
+				}
+			}
+			mut a := sparse.new_csr(5, 3, rp, ci, va, .reject)!
+			mut sm_p := sparse.new_sell_from_csr(&a, sparse.strict_sell_config(c_h, sig)!)!
+			mut sm_1 := sparse.new_sell_from_csr(&a, sparse.strict_sell_config(c_h, 1)!)!
+			mut sm_8 := sparse.new_sell_from_csr(&a, sparse.strict_sell_config(8, sig)!)!
+			mut dst_s8 := [2.0, 4.0, 6.0, 8.0, 10.0]
+			mut rt := sm_p.to_csr()!
+			defer {
+				a.destroy()
+				sm_p.destroy()
+				sm_1.destroy()
+				sm_8.destroy()
+				rt.destroy()
+				unsafe { dst_s8.free() }
+			}
+			frame_before = bits_fingerprint_slice(dst_sell)
+			cfg_ab := sparse.SpMvConfig{
+				fp_mode:      .strict
+				nan_policy:   .reject
+				alias_policy: .forbid_overlap
+				alpha:        alpha
+				beta:         beta
+			}
+			a.mul_vec_into(x, mut dst_csr, cfg_ab)!
+			sm_p.mul_vec_into(x, mut dst_sell, cfg_ab)!
+			sm_8.mul_vec_into(x, mut dst_s8, cfg_ab)!
+			frame_after = bits_fingerprint_slice(dst_sell)
+			cfg_neg0 := sparse.SpMvConfig{
+				fp_mode:      .approx
+				nan_policy:   .reject
+				alias_policy: .forbid_overlap
+				alpha:        1.0
+				beta:         -0.0
+			}
+			a.mul_vec_into(x, mut dst_c1, cfg_neg0)!
+			sm_1.mul_vec_into(x, mut dst_s1, cfg_neg0)!
+			a.mul_trans_vec_into(xt, mut dt_csr, sparse.strict_spmv_config())!
+			sm_p.mul_trans_vec_into(xt, mut dt_sell, sparse.strict_spmv_config())!
+			mut parity := rt.nnz() == a.nnz() && sm_p.get(3, 2)! == 11.0 && sm_p.get(2, 0)! == 0.0
+			for i := 0; i < 5; i++ {
+				if math.f64_bits(dst_sell[i]) != math.f64_bits(dst_csr[i])
+					|| math.f64_bits(dst_s8[i]) != math.f64_bits(dst_csr[i])
+					|| math.f64_bits(dst_s1[i]) != math.f64_bits(dst_c1[i])
+				{
+					parity = false
+				}
+			}
+			for j := 0; j < 3; j++ {
+				if math.f64_bits(dt_sell[j]) != math.f64_bits(dt_csr[j]) {
+					parity = false
+				}
+			}
+			bool_out = parity
+			items = []f64{cap: 5}
+			for v in dst_sell {
+				items << v
+			}
+			observed_writes = ['dst']
+		}
+		'sell_padding_propagate' {
+			c_h := int(ctx.when_int(case_id, 'int_arg')!)
+			sig := int(ctx.when_int(case_id, 'int_limit')!)
+			rp := [0, 3, 4, 4, 6]
+			ci := [0, 1, 2, 1, 0, 2]
+			va := [1.0, 2.0, 3.0, 5.0, 7.0, 11.0]
+			x := [math.nan(), 2.0, math.inf(1)]
+			mut ds_strict := [0.0, 0.0, 0.0, 0.0]
+			mut ds_approx := [0.0, 0.0, 0.0, 0.0]
+			mut dc_strict := [0.0, 0.0, 0.0, 0.0]
+			mut dc_approx := [0.0, 0.0, 0.0, 0.0]
+			defer {
+				unsafe {
+					rp.free()
+					ci.free()
+					va.free()
+					x.free()
+					ds_strict.free()
+					ds_approx.free()
+					dc_strict.free()
+					dc_approx.free()
+				}
+			}
+			mut a := sparse.new_csr(4, 3, rp, ci, va, .reject)!
+			mut sm := sparse.new_sell_from_csr(&a, sparse.strict_sell_config(c_h, sig)!)!
+			defer {
+				a.destroy()
+				sm.destroy()
+			}
+			frame_before = bits_fingerprint_slice(ds_strict)
+			cfg_ps := sparse.SpMvConfig{
+				fp_mode:      .strict
+				nan_policy:   .propagate
+				alias_policy: .forbid_overlap
+				alpha:        1.0
+				beta:         0.0
+			}
+			cfg_pa := sparse.SpMvConfig{
+				fp_mode:      .approx
+				nan_policy:   .propagate
+				alias_policy: .forbid_overlap
+				alpha:        1.0
+				beta:         0.0
+			}
+			a.mul_vec_into(x, mut dc_strict, cfg_ps)!
+			a.mul_vec_into(x, mut dc_approx, cfg_pa)!
+			sm.mul_vec_into(x, mut ds_strict, cfg_ps)!
+			sm.mul_vec_into(x, mut ds_approx, cfg_pa)!
+			frame_after = bits_fingerprint_slice(ds_strict)
+			bool_out = math.is_nan(ds_strict[0]) && math.is_nan(dc_strict[0])
+				&& math.is_nan(ds_strict[3]) && math.is_nan(dc_strict[3])
+				&& math.is_nan(ds_approx[0]) && math.is_nan(dc_approx[0])
+				&& math.is_nan(ds_approx[3]) && math.is_nan(dc_approx[3])
+				&& math.f64_bits(ds_strict[1]) == math.f64_bits(dc_strict[1])
+				&& math.f64_bits(ds_strict[2]) == math.f64_bits(dc_strict[2])
+				&& math.f64_bits(ds_approx[1]) == math.f64_bits(dc_approx[1])
+				&& math.f64_bits(ds_approx[2]) == math.f64_bits(dc_approx[2])
+			items = []f64{cap: 4}
+			items << ds_strict[1]
+			items << ds_strict[2]
+			items << ds_approx[1]
+			items << ds_approx[2]
+			observed_writes = ['dst']
+		}
+		'sell_fail_closed' {
+			mut dst := decode_f64_list_sparse(ctx.when_any(case_id, 'samples')!)!
+			rp := [0, 1, 2]
+			ci := [0, 1]
+			va := [2.0, 3.0]
+			x_nan := [1.0, math.nan()]
+			defer {
+				unsafe {
+					dst.free()
+					rp.free()
+					ci.free()
+					va.free()
+					x_nan.free()
+				}
+			}
+			mut cfg_code := ''
+			if _ := (sparse.SellConfig{}).validate() {
+			} else {
+				cfg_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut cap_code := ''
+			if _ := sparse.strict_sell_config(sparse.max_sell_slice_height + 1, 1) {
+			} else {
+				cap_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut uninit_code := ''
+			z_sm := sparse.SellMatrix{}
+			if _ := z_sm.get(0, 0) {
+			} else {
+				uninit_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut a := sparse.new_csr(2, 2, rp, ci, va, .reject)!
+			mut sm := sparse.new_sell_from_csr(&a, sparse.strict_sell_config(4, 1)!)!
+			defer {
+				a.destroy()
+				sm.destroy()
+			}
+			frame_before = bits_fingerprint_slice(dst)
+			mut ovlp_code := ''
+			if _ := sm.mul_vec_into(dst, mut dst, sparse.strict_spmv_config()) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				ovlp_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut nan_code := ''
+			if _ := sm.mul_vec_into(x_nan, mut dst, sparse.strict_spmv_config()) {
+			} else {
+				nan_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			frame_after = bits_fingerprint_slice(dst)
+			items = []f64{cap: 2}
+			items << dst[0]
+			items << dst[1]
+			text_out = 'cfg=${cfg_code}|cap=${cap_code}|uninit=${uninit_code}|ovlp=${ovlp_code}|nan=${nan_code}'
+			unsafe {
+				cfg_code.free()
+				cap_code.free()
+				uninit_code.free()
+				ovlp_code.free()
+				nan_code.free()
+			}
+		}
 		else {
 			return error('unsupported science-sparse operation: ${op}')
 		}
@@ -642,6 +865,9 @@ fn test_science_sparse_contract() ! {
 		'preconditioner-singular-pivot-zero-and-tol-boundary',
 		'csr-invalid-structure-rejected',
 		'unset-policy-zero-value-and-limit-fail-closed',
+		'sell-spmv-and-transpose-bit-exact-across-c-sigma',
+		'sell-padding-ignored-under-propagate-nonfinite',
+		'sell-config-uninit-overlap-and-nan-atomic-fail-closed',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'science-sparse'

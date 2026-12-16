@@ -987,3 +987,457 @@ fn test_dial_buckets_wrap_around_w0_and_decrease_key() ! {
 	ch.close()
 	cctx.destroy()
 }
+
+fn test_direction_optimizing_bfs_config_and_fail_closed() ! {
+	// Zero-value and non-positive BfsDirectionConfig rejected
+	if _ := (BfsDirectionConfig{}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	bad_alpha := BfsDirectionConfig{
+		alpha:           0
+		beta:            24
+		max_relaxations: resources.unlimited_limit()
+	}
+	if _ := bad_alpha.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	bad_beta := BfsDirectionConfig{
+		alpha:           14
+		beta:            -1
+		max_relaxations: resources.unlimited_limit()
+	}
+	if _ := bad_beta.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	bad_lim := BfsDirectionConfig{
+		alpha: 14
+		beta:  24
+	}
+	if _ := bad_lim.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+
+	// ShortestPathConfig validation for .bfs_direction_optimizing and non-DO algorithms
+	missing_ab := ShortestPathConfig{
+		algorithm:       .bfs_direction_optimizing
+		max_relaxations: resources.unlimited_limit()
+	}
+	if _ := missing_ab.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	if _ := strict_bfs_direction_optimizing_config_with(0, 24, resources.unlimited_limit()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	bad_other := ShortestPathConfig{
+		algorithm:       .bfs_unweighted
+		max_relaxations: resources.unlimited_limit()
+		bfs_alpha:       14
+	}
+	if _ := bad_other.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+
+	// Uninitialized ReverseIndex & cross-graph ReverseIndex fail closed
+	mut z_rev := ReverseIndex{}
+	assert !z_rev.is_valid()
+	assert z_rev.graph_id() == 0 && z_rev.version() == 0 && z_rev.node_count() == 0
+	if _ := z_rev.in_degree(NodeId{}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	z_rev.destroy()
+	z_rev.destroy()
+
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	mut b := new_graph_builder(strict_directed_builder_config(3, 4)!)!
+	defer {
+		b.destroy()
+	}
+	b.add_edge(0, 1, 1.0)!
+	b.add_edge(1, 2, 1.0)!
+	mut g1 := b.build()!
+	mut g2 := b.build()!
+	mut rev2 := g2.build_reverse_index(&bg)!
+	defer {
+		g1.destroy()
+		g2.destroy()
+		rev2.destroy()
+	}
+	assert rev2.is_valid() && rev2.graph_id() == g2.id() && rev2.version() == g2.version()
+	assert (rev2.in_degree(g2.node(2)!)!) == 1
+	assert (rev2.in_degree(g2.node(0)!)!) == 0
+	if _ := rev2.in_degree(g1.node(0)!) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cross_graph_node
+		errors.destroy_error(err)
+	}
+	mut dst := [-9, -9, -9]
+	defer {
+		unsafe { dst.free() }
+	}
+	if _ := g1.bfs_distances_direction_optimizing_with_reverse_into(&bg, g1.node(0)!,
+		&rev2, mut dst, strict_direction_optimizing_bfs_config())
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cross_graph_node
+		errors.destroy_error(err)
+	}
+	if _ := g1.bfs_distances_direction_optimizing_with_reverse_into(&bg, g1.node(0)!,
+		&z_rev, mut dst, strict_direction_optimizing_bfs_config())
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if mut _ := g1.shortest_path_with_reverse(&bg, g1.node(0)!, g1.node(2)!, &rev2, strict_bfs_direction_optimizing_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cross_graph_node
+		errors.destroy_error(err)
+	}
+	// Wrong dst length rejected atomically
+	mut small_dst := [-7, -7]
+	defer {
+		unsafe { small_dst.free() }
+	}
+	if _ := g1.bfs_distances_direction_optimizing_into(&bg, g1.node(0)!, mut small_dst,
+		strict_direction_optimizing_bfs_config())
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert small_dst[0] == -7 && small_dst[1] == -7
+}
+
+fn test_direction_optimizing_bfs_switching_predecessor_budget_and_cancel() ! {
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	// Layered dense hub graph triggering TD -> BU -> TD:
+	// 0 -> {1..10} (dense clique among 1..10), and {1..10} -> {11..20}, and 20 -> 21 (shrink back to TD).
+	// Vertex 22 is isolated (unreachable).
+	n := 23
+	mut bu := new_graph_builder(strict_undirected_builder_config(n, 400)!)!
+	mut bd := new_graph_builder(strict_directed_builder_config(n, 400)!)!
+	defer {
+		bu.destroy()
+		bd.destroy()
+	}
+	for u := 1; u <= 10; u++ {
+		bu.add_edge(0, u, 1.0)!
+		bd.add_edge(0, u, 1.0)!
+	}
+	for u := 1; u <= 10; u++ {
+		for v := u + 1; v <= 10; v++ {
+			bu.add_edge(u, v, 1.0)!
+			bd.add_edge(u, v, 1.0)!
+			bd.add_edge(v, u, 1.0)!
+		}
+		for w := 11; w <= 20; w++ {
+			bu.add_edge(u, w, 1.0)!
+			bd.add_edge(u, w, 1.0)!
+		}
+	}
+	bu.add_edge(20, 21, 1.0)!
+	bd.add_edge(20, 21, 1.0)!
+	mut gu := bu.build()!
+	mut gd := bd.build()!
+	mut rev_d := gd.build_reverse_index(&bg)!
+	defer {
+		gu.destroy()
+		gd.destroy()
+		rev_d.destroy()
+	}
+
+	mut fr := new_frontier(n, n)!
+	mut d_td := []int{len: n, init: -1}
+	mut d_do := []int{len: n, init: -1}
+	mut d_dir_lazy := []int{len: n, init: -1}
+	mut d_dir_rev := []int{len: n, init: -1}
+	defer {
+		fr.destroy()
+		unsafe {
+			d_td.free()
+			d_do.free()
+			d_dir_lazy.free()
+			d_dir_rev.free()
+		}
+	}
+	dcfg := BfsDirectionConfig{
+		alpha:           2
+		beta:            4
+		max_relaxations: resources.unlimited_limit()
+	}
+	reached_u := gu.bfs_distances_into(&bg, gu.node(0)!, mut fr, mut d_td)!
+	rep_u := gu.bfs_distances_direction_optimizing_into(&bg, gu.node(0)!, mut d_do, dcfg)!
+	assert reached_u == 22 && rep_u.reached_count == 22
+	assert rep_u.top_down_levels > 0 && rep_u.bottom_up_levels > 0
+	for i := 0; i < n; i++ {
+		assert d_do[i] == d_td[i]
+	}
+	assert d_do[22] == -1
+
+	// Directed: both lazy reverse build and explicit ReverseIndex match top-down identically
+	reached_d := gd.bfs_distances_into(&bg, gd.node(0)!, mut fr, mut d_td)!
+	rep_dl := gd.bfs_distances_direction_optimizing_into(&bg, gd.node(0)!, mut d_dir_lazy,
+		dcfg)!
+	rep_dr := gd.bfs_distances_direction_optimizing_with_reverse_into(&bg, gd.node(0)!,
+		&rev_d, mut d_dir_rev, dcfg)!
+	assert reached_d == 22 && rep_dl.reached_count == 22 && rep_dr.reached_count == 22
+	assert rep_dl.bottom_up_levels > 0 && rep_dr.bottom_up_levels > 0
+	assert rep_dl.inspected_edges == rep_dr.inspected_edges
+	// Bottom-up skips intra-clique and redundant layer edges!
+	mut td_edges_d := u64(0)
+	for i := 0; i < n; i++ {
+		if d_td[i] != -1 {
+			td_edges_d += u64(gd.out_degree(gd.node(i)!)!)
+		}
+	}
+	assert rep_dr.inspected_edges < td_edges_d
+	for i := 0; i < n; i++ {
+		assert d_dir_lazy[i] == d_td[i]
+		assert d_dir_rev[i] == d_td[i]
+	}
+
+	// Deterministic minimum-index predecessor in bottom-up phase:
+	// Node 15 has incoming neighbors 1..10 all at level 1 -> must pick parent 1!
+	sp_cfg := strict_bfs_direction_optimizing_config_with(2, 4, resources.unlimited_limit())!
+	mut p_u := gu.shortest_path(&bg, gu.node(0)!, gu.node(15)!, sp_cfg)!
+	mut p_d := gd.shortest_path_with_reverse(&bg, gd.node(0)!, gd.node(15)!, &rev_d, sp_cfg)!
+	defer {
+		p_u.destroy()
+		p_d.destroy()
+	}
+	assert p_u.is_reachable() && p_u.algorithm() == .bfs_direction_optimizing
+	assert p_u.total_cost()! == 2.0 && p_u.len() == 3
+	assert (p_u.node_at(0)!).index() == 0 && (p_u.node_at(1)!).index() == 1
+		&& (p_u.node_at(2)!).index() == 15
+	assert p_d.is_reachable() && p_d.total_cost()! == 2.0 && (p_d.node_at(1)!).index() == 1
+
+	// Source == target and unreachable target
+	mut p_self := gu.shortest_path(&bg, gu.node(0)!, gu.node(0)!, sp_cfg)!
+	assert p_self.is_reachable() && p_self.total_cost()! == 0.0 && p_self.len() == 1
+		&& p_self.relaxed_edges() == 0
+	p_self.destroy()
+	mut p_unr := gu.shortest_path(&bg, gu.node(0)!, gu.node(22)!, sp_cfg)!
+	assert !p_unr.is_reachable()
+	p_unr.destroy()
+
+	// Exact max_relaxations boundary & error atomicity on dst
+	// Independent exact enumeration on directed layered graph `gd` (target 21, alpha=2, beta=4):
+	// Level 0 (TD): node 0 inspects 10 outgoing edges -> frontier {1..10}, mf=190, mu=1 -> switches to BU.
+	// Level 1 (BU): probe target 21 (1 edge: 20->21, miss) + nodes 11..20 (1 edge each: 1->w, hit = 10 edges) = 11 edges.
+	// Level 2 (BU): probe target 21 (1 edge: 20->21, hit!) = 1 edge.
+	// Total independent exact inspection count = 10 + 11 + 1 = 22!
+	exact_sp_22 := strict_bfs_direction_optimizing_config_with(2, 4, resources.finite_limit(22))!
+	tight_sp_21 := strict_bfs_direction_optimizing_config_with(2, 4, resources.finite_limit(21))!
+	mut p22_lazy := gd.shortest_path(&bg, gd.node(0)!, gd.node(21)!, exact_sp_22)!
+	mut p22_rev := gd.shortest_path_with_reverse(&bg, gd.node(0)!, gd.node(21)!, &rev_d,
+		exact_sp_22)!
+	assert p22_lazy.is_reachable() && p22_lazy.total_cost()! == 3.0 && p22_lazy.relaxed_edges() == 22
+	assert p22_rev.is_reachable() && p22_rev.total_cost()! == 3.0 && p22_rev.relaxed_edges() == 22
+	p22_lazy.destroy()
+	p22_rev.destroy()
+	if mut _ := gd.shortest_path(&bg, gd.node(0)!, gd.node(21)!, tight_sp_21) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	if mut _ := gd.shortest_path_with_reverse(&bg, gd.node(0)!, gd.node(21)!, &rev_d,
+		tight_sp_21)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// Directed sink diamond (0->1, 0->2, 1->3, 2->3) with alpha=1, beta=4:
+	// After level 0, frontier={1,2}, mf=2, mu=0 (unvisited node 3 is a sink).
+	// Removing mu>0 switches to BU at level 1, inspecting 1 incoming edge (1->3) -> total 3 edges!
+	mut b_dia := new_graph_builder(strict_directed_builder_config(4, 4)!)!
+	defer {
+		b_dia.destroy()
+	}
+	b_dia.add_edge(0, 1, 1.0)!
+	b_dia.add_edge(0, 2, 1.0)!
+	b_dia.add_edge(1, 3, 1.0)!
+	b_dia.add_edge(2, 3, 1.0)!
+	mut g_dia := b_dia.build()!
+	defer {
+		g_dia.destroy()
+	}
+	mut d_dia := [-1, -1, -1, -1]
+	defer {
+		unsafe { d_dia.free() }
+	}
+	dia_cfg_ok := BfsDirectionConfig{
+		alpha:           1
+		beta:            4
+		max_relaxations: resources.finite_limit(3)
+	}
+	rep_dia := g_dia.bfs_distances_direction_optimizing_into(&bg, g_dia.node(0)!, mut d_dia,
+		dia_cfg_ok)!
+	assert rep_dia.reached_count == 4 && rep_dia.bottom_up_levels == 2
+		&& rep_dia.inspected_edges == 3 && d_dia[3] == 2
+	dia_cfg_fail := BfsDirectionConfig{
+		alpha:           1
+		beta:            4
+		max_relaxations: resources.finite_limit(2)
+	}
+	if _ := g_dia.bfs_distances_direction_optimizing_into(&bg, g_dia.node(0)!, mut d_dia,
+		dia_cfg_fail)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// Inspection counter overflow & limit boundaries
+	assert (next_inspected_edge(0, true, 1)!) == 1
+	if _ := next_inspected_edge(1, true, 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	if _ := next_inspected_edge(max_u64, false, 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	mut d_atomic := []int{len: n, init: -99}
+	defer {
+		unsafe { d_atomic.free() }
+	}
+	exact_lim := BfsDirectionConfig{
+		alpha:           2
+		beta:            4
+		max_relaxations: resources.finite_limit(rep_u.inspected_edges)
+	}
+	rep_ok := gu.bfs_distances_direction_optimizing_into(&bg, gu.node(0)!, mut d_atomic,
+		exact_lim)!
+	assert rep_ok.inspected_edges == rep_u.inspected_edges
+	for i := 0; i < n; i++ {
+		d_atomic[i] = -99
+	}
+	tight_lim := BfsDirectionConfig{
+		alpha:           2
+		beta:            4
+		max_relaxations: resources.finite_limit(rep_u.inspected_edges - 1)
+	}
+	if _ := gu.bfs_distances_direction_optimizing_into(&bg, gu.node(0)!, mut d_atomic,
+		tight_lim)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	for i := 0; i < n; i++ {
+		assert d_atomic[i] == -99
+	}
+	tight_sp := strict_bfs_direction_optimizing_config_with(2, 4, resources.finite_limit(5))!
+	if mut _ := gu.shortest_path(&bg, gu.node(0)!, gu.node(21)!, tight_sp) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// Overflow-free extreme alpha = max_int, beta = max_int (UBSan check)
+	ext_cfg := BfsDirectionConfig{
+		alpha:           max_int
+		beta:            max_int
+		max_relaxations: resources.unlimited_limit()
+	}
+	rep_ext := gu.bfs_distances_direction_optimizing_into(&bg, gu.node(0)!, mut d_do,
+		ext_cfg)!
+	assert rep_ext.reached_count == 22
+
+	// High-diameter chain stays 100% top-down (bottom_up_levels == 0)
+	mut bp := new_graph_builder(strict_undirected_builder_config(40, 40)!)!
+	defer {
+		bp.destroy()
+	}
+	for i := 0; i < 39; i++ {
+		bp.add_edge(i, i + 1, 1.0)!
+	}
+	mut gp := bp.build()!
+	defer {
+		gp.destroy()
+	}
+	mut dp_arr := []int{len: 40, init: -1}
+	defer {
+		unsafe { dp_arr.free() }
+	}
+	rep_p := gp.bfs_distances_direction_optimizing_into(&bg, gp.node(0)!, mut dp_arr,
+		strict_direction_optimizing_bfs_config())!
+	assert rep_p.reached_count == 40 && rep_p.bottom_up_levels == 0 && dp_arr[39] == 39
+
+	// Cooperative cancellation & deadline
+	mut cctx, mut ch := bctx.with_cancel_bounded(mut bg, 2, 2)!
+	ch.cancel()
+	if _ := gu.bfs_distances_direction_optimizing_into(&cctx, gu.node(0)!, mut d_atomic,
+		dcfg)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+	if mut _ := gd.build_reverse_index(&cctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+	ch.close()
+	cctx.destroy()
+
+	mut dctx, mut dh := bctx.with_deadline_bounded(mut bg, 1, 2, 2)!
+	if mut _ := gu.shortest_path(&dctx, gu.node(0)!, gu.node(21)!, sp_cfg) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		errors.destroy_error(err)
+	}
+	dh.close()
+	dctx.destroy()
+}

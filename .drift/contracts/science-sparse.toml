@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "science-sparse"
-intent = "Verify SparseBuilder duplicate-before-drop normalization, 0-nnz CSR/CSC/COO round-trips and transpose, SpMV alpha/beta and beta==0 overwrite without reading stale NaN, strict alias and NaN error atomicity, Jacobi/SSOR(omega=0.5)/ILU(0) preconditioners and singular-pivot rejection (including pivot_tol==0), structural validation, capacity limits, and fail-closed zero-value/unset handling."
+intent = "Verify SparseBuilder duplicate-before-drop normalization, 0-nnz CSR/CSC/COO round-trips and transpose, SpMV alpha/beta and beta==0 overwrite without reading stale NaN, SELL-C-sigma SellMatrix bit-exact SpMV/transpose parity and padding safety under non-finite propagation, strict alias and NaN error atomicity, Jacobi/SSOR(omega=0.5)/ILU(0) preconditioners and singular-pivot rejection (including pivot_tol==0), structural validation, capacity limits, and fail-closed zero-value/unset handling."
 
 [use]
 profile = "science-api@1"
@@ -13,8 +13,8 @@ indirect = "none"
 
 [bind]
 code = [
-  "sparse/sparse.v", "sparse/builder.v", "sparse/csr.v", "sparse/csc.v", "sparse/precond.v",
-  "sparse/sparse_test.v", "sparse/sparse_laws_test.v",
+  "sparse/sparse.v", "sparse/builder.v", "sparse/csr.v", "sparse/csc.v", "sparse/sell.v",
+  "sparse/precond.v", "sparse/sparse_test.v", "sparse/sparse_laws_test.v",
 ]
 
 [cases.builder-duplicate-then-zero-drop-interaction]
@@ -129,6 +129,41 @@ then.ok = false
 then.error_code = "230503"
 then.category = "invalid_input"
 then.text_output = "bcfg_zero=230503|bcfg_unset=230501|scfg=230501|pcfg=230501|uninit=230502|limit=230511"
+
+[cases.sell-spmv-and-transpose-bit-exact-across-c-sigma]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "sell_spmv_transpose_parity"
+when.int_arg = 4
+when.int_limit = 64
+when.float_input = 2.0
+when.float_arg = 0.5
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.items = [29.0, 22.0, 3.0, 84.0, 57.0]
+
+[cases.sell-padding-ignored-under-propagate-nonfinite]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "sell_padding_propagate"
+when.int_arg = 4
+when.int_limit = 4
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.items = [10.0, 0.0, 10.0, 0.0]
+
+[cases.sell-config-uninit-overlap-and-nan-atomic-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "sell_fail_closed"
+when.samples = [7.0, 8.0]
+then.ok = false
+then.error_code = "230509"
+then.category = "conflict"
+then.items = [7.0, 8.0]
+then.text_output = "cfg=230501|cap=230511|uninit=230502|ovlp=230509|nan=230507"
 
 [approval]
 behavior_ref = "dr2b:596065c56bc3"

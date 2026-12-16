@@ -25,21 +25,26 @@ pub enum ShortestPathAlgorithm {
 	dag_dp
 	zero_one_bfs
 	dial_buckets
+	bfs_direction_optimizing
 }
 
 // ShortestPathConfig configures the shortest-path algorithm, explicit
 // `base.resources.Limit` relaxation ceiling (`.finite_limit(n)` or `.unlimited_limit()`;
-// zero value `.unset` fails closed), and `max_weight` (`W`, required for `.dial_buckets`
-// with `0 <= W <= max_dial_bucket_weight`, forbidden for other algorithms).
+// zero value `.unset` fails closed), `max_weight` (`W`, required for `.dial_buckets`
+// with `0 <= W <= max_dial_bucket_weight`, forbidden for other algorithms), and
+// `bfs_alpha` / `bfs_beta` (both required and positive for `.bfs_direction_optimizing`,
+// forbidden for other algorithms).
 pub struct ShortestPathConfig {
 pub:
 	algorithm       ShortestPathAlgorithm
 	max_relaxations resources.Limit
 	max_weight      ?int
+	bfs_alpha       ?int
+	bfs_beta        ?int
 }
 
-// validate verifies that `algorithm`, `max_relaxations`, and `max_weight` are explicitly
-// and consistently configured.
+// validate verifies that `algorithm`, `max_relaxations`, `max_weight`, and
+// `bfs_alpha` / `bfs_beta` are explicitly and consistently configured.
 pub fn (c ShortestPathConfig) validate() ! {
 	if c.algorithm == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset shortest path algorithm')
@@ -60,6 +65,19 @@ pub fn (c ShortestPathConfig) validate() ! {
 		}
 	} else if c.max_weight != none {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'max_weight is only valid for dial_buckets')
+	}
+	if c.algorithm == .bfs_direction_optimizing {
+		alpha := c.bfs_alpha or {
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'bfs_direction_optimizing requires explicit bfs_alpha')
+		}
+		beta := c.bfs_beta or {
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'bfs_direction_optimizing requires explicit bfs_beta')
+		}
+		if alpha <= 0 || beta <= 0 {
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'bfs_direction_optimizing bfs_alpha and bfs_beta must be positive')
+		}
+	} else if c.bfs_alpha != none || c.bfs_beta != none {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'bfs_alpha and bfs_beta are only valid for bfs_direction_optimizing')
 	}
 }
 
@@ -113,6 +131,31 @@ pub fn strict_dial_config(max_weight int) !ShortestPathConfig {
 		algorithm:       .dial_buckets
 		max_relaxations: resources.unlimited_limit()
 		max_weight:      max_weight
+	}
+	cfg.validate()!
+	return cfg
+}
+
+// strict_bfs_direction_optimizing_config returns a validated Beamer direction-optimizing
+// unweighted shortest-path preset (`bfs_alpha = 14`, `bfs_beta = 24`, unlimited relaxations).
+pub fn strict_bfs_direction_optimizing_config() ShortestPathConfig {
+	return ShortestPathConfig{
+		algorithm:       .bfs_direction_optimizing
+		max_relaxations: resources.unlimited_limit()
+		bfs_alpha:       14
+		bfs_beta:        24
+	}
+}
+
+// strict_bfs_direction_optimizing_config_with returns a validated Beamer
+// direction-optimizing shortest-path config with explicit `alpha`, `beta`, and
+// `max_relaxations` budget.
+pub fn strict_bfs_direction_optimizing_config_with(alpha int, beta int, max_relaxations resources.Limit) !ShortestPathConfig {
+	cfg := ShortestPathConfig{
+		algorithm:       .bfs_direction_optimizing
+		max_relaxations: max_relaxations
+		bfs_alpha:       alpha
+		bfs_beta:        beta
 	}
 	cfg.validate()!
 	return cfg
@@ -1078,6 +1121,9 @@ pub fn (g &CsrGraph) shortest_path(ctx &bctx.Context, source NodeId, target Node
 				return errors.new_literal(err_invalid_policy, .invalid_input, 'dial_buckets requires explicit max_weight')
 			}
 			return g.shortest_path_dial_buckets(ctx, s, t, cfg, mw)
+		}
+		.bfs_direction_optimizing {
+			return g.shortest_path_bfs_direction_optimizing(ctx, s, t, cfg, unsafe { nil })
 		}
 		.unset {
 			return errors.new_literal(err_invalid_policy, .invalid_input, 'unset shortest path algorithm')

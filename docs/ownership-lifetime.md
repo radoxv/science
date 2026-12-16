@@ -10,18 +10,18 @@ undefined behaviour.
 - **Pure value types (0 heap allocations, no `destroy()`):**
   - `science.interval`: `Interval`, `Bound`, `Uncertainty`, `IntervalPolicy`,
     and all rounding/arithmetic helpers.
-  - `science.sparse`: `Triplet`, `BuilderConfig`, `SpMvConfig`,
+  - `science.sparse`: `Triplet`, `BuilderConfig`, `SpMvConfig`, `SellConfig`,
     `PreconditionerConfig`.
   - `science.solvers`: `Tolerance`, `SolveReport`, `LinearSolveConfig`,
     `IntegratorConfig`, `ConstrainedConfig`, `Poisson1dProblem`.
   - `science.graph`: `NodeId`, `Edge`, `Topology`, `GraphBuilderConfig`,
-    `ShortestPathConfig`.
+    `BfsDirectionConfig`, `BfsReport`, `ShortestPathConfig`.
   - `science.experiments`: `Seed`, `SweepLimits`, `MetricSummary`.
 - **Single-owner heap types (idempotent `destroy()` required under `-gc none`):**
-  - `science.sparse`: `Coo`, `Csr`, `Csc`, `SparseBuilder`, `Preconditioner`.
+  - `science.sparse`: `Coo`, `Csr`, `Csc`, `SellMatrix`, `SparseBuilder`, `Preconditioner`.
   - `science.solvers`: `OdeProblem`, `OdeSolution`, `ConstrainedProblem`,
     `ConstrainedSolution`, `Poisson1dSolution`.
-  - `science.graph`: `GraphBuilder`, `CsrGraph`, `Frontier`, `Path`,
+  - `science.graph`: `GraphBuilder`, `CsrGraph`, `ReverseIndex`, `Frontier`, `Path`,
     `TopoOrder`, `Components`, `Matching`.
   - `science.experiments`: `ExperimentSpec`, `Artifact`, `ParameterSweep`,
     `TrialInput`, `TrialOutput`, `RunReport`, `SweepReport`, `ExperimentMeters`.

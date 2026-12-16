@@ -2,16 +2,17 @@
 
 `import science.sparse`
 
-Explicit-policy compressed sparse linear algebra (`Csr`, `Csc`, `Coo`),
-bounded triplet assembly (`SparseBuilder`), dense `tensor.Tensor[f64]`
-interop, sparse matrix norms, and algebraic preconditioners (`Preconditioner`).
+Explicit-policy compressed sparse linear algebra (`Csr`, `Csc`, `Coo`,
+`SellMatrix`), bounded triplet assembly (`SparseBuilder`), dense
+`tensor.Tensor[f64]` interop, sparse matrix norms, and algebraic
+preconditioners (`Preconditioner`).
 
 ## Error Codes (`230500..230999`)
 
 | Constant | Code | Category | Trigger |
 | --- | --- | --- | --- |
 | `err_invalid_policy` | `230501` | `invalid_input` | `.unset` policy enum, invalid tolerance, invalid `omega` |
-| `err_uninitialized` | `230502` | `invalid_input` | Zero-value or destroyed `Coo`, `Csr`, `Csc`, `SparseBuilder`, `Preconditioner` |
+| `err_uninitialized` | `230502` | `invalid_input` | Zero-value or destroyed `Coo`, `Csr`, `Csc`, `SellMatrix`, `SparseBuilder`, `Preconditioner` |
 | `err_invalid_shape` | `230503` | `invalid_input` | Non-positive dimensions or non-square matrix where square is required |
 | `err_out_of_bounds` | `230504` | `invalid_input` | Row, column, or entry index outside `[0, dim)` |
 | `err_invalid_structure` | `230505` | `invalid_input` | Non-monotonic offsets, `ptr[0] != 0`, `ptr[end] != nnz`, unsorted or duplicate indices in CSR/CSC |
@@ -20,7 +21,7 @@ interop, sparse matrix norms, and algebraic preconditioners (`Preconditioner`).
 | `err_shape_mismatch` | `230508` | `invalid_input` | Incompatible vector, matrix, or destination lengths |
 | `err_overlap_denied` | `230509` | `conflict` | Overlapping `x` and `dst` under `memory.AliasPolicy.forbid_overlap` |
 | `err_singular_pivot` | `230510` | `invalid_input` | Missing or `|diag| <= pivot_tol` diagonal entry in Jacobi, SSOR, or ILU(0) |
-| `err_limit_exceeded` | `230511` | `limit_exceeded` | Builder `max_entries` or `resources.Budget` exceeded |
+| `err_limit_exceeded` | `230511` | `limit_exceeded` | Builder `max_entries`, `max_sell_slice_height`, or `resources.Budget` exceeded |
 | `err_overflow` | `230512` | `invalid_input` | Checked integer/byte multiplication overflow |
 | `err_allocation_failed` | `230513` | `unavailable` | Backing buffer allocation failed |
 | `err_unsupported_device` | `230514` | `unsupported` | Non-CPU `tensor.TensorView[f64]` passed to `from_dense` |
@@ -36,6 +37,11 @@ interop, sparse matrix norms, and algebraic preconditioners (`Preconditioner`).
   `nan_policy`.
 - **`SpMvConfig`** (`validate() !`, `strict_spmv_config()`):
   `fp_mode`, `nan_policy`, `alias_policy`, `alpha`, `beta`.
+- **`max_sell_slice_height`**: explicit upper ceiling (`64`) on
+  `SellConfig.slice_height` (`C`).
+- **`SellConfig`** (`validate() !`, `strict_sell_config(slice_height, sort_window) !`):
+  `slice_height` (`C` rows per column-major slice), `sort_window` (`sigma`
+  local descending row-length sorting window; `1` preserves original row order).
 - **`PreconditionerConfig`** (`validate() !`, `strict_jacobi_config(pivot_tol) !`,
   `strict_ilu0_config(pivot_tol) !`, `strict_ssor_config(omega, pivot_tol) !`):
   `kind`, `pivot_tol`, `omega`, `nan_policy`.
@@ -76,6 +82,25 @@ interop, sparse matrix norms, and algebraic preconditioners (`Preconditioner`).
   offsets. Supports `new_csc(...) !`, `get(row, col) !f64`,
   `mul_vec_into(x, mut dst, cfg) !`, `mul_vec(x, cfg) !tensor.Tensor[f64]`,
   `to_csr() !Csr`, `to_dense(order) !tensor.Tensor[f64]`, `size_bytes() u64`.
+- **`SellMatrix`**: additive SELL-C-sigma matrix constructed via
+  `new_sell_from_csr(src &Csr, cfg SellConfig) !SellMatrix` without mutating
+  `src`. Packs slices of `C` rows column-major with 32-bit `i32` column indices
+  and optional local descending row-length sorting across windows of `sigma`
+  rows (`sigma == 1` omits permutation buffers; `nnz == 0` omits entry buffers).
+  Strictly preserves ascending intra-row column order and skips all padding
+  slots (never computing `0.0 * x` on padded lanes), delivering bit-exact
+  parity with `Csr.mul_vec_into` and `Csr.mul_trans_vec_into` across both
+  `.strict` and `.approx` modes and `.reject`/`.propagate` NaN policies (under
+  standard IEEE-754 binary64 evaluation with `-ffp-contract=off`, matching
+  `Makefile`). Worst-case padded slot count is bounded by
+  $C \cdot \sum_s \max_{r \in s} d_r$ (checked against `max_int` overflow; choose
+  `sort_window > 1`, e.g. `64` or `256`, on skewed/power-law matrices to bound
+  `padding_ratio()`).
+  Supports `rows()`, `cols()`, `nnz()`, `slice_height()`, `sort_window()`,
+  `slice_count()`, `stored_slots()`, `padding_ratio()`, `size_bytes()`,
+  `get(row, col) !f64`, `mul_vec_into(x, mut dst, cfg) !`,
+  `mul_vec(x, cfg) !tensor.Tensor[f64]`,
+  `mul_trans_vec_into(x, mut dst, cfg) !`, `to_csr() !Csr`, `destroy()`.
 - **`Preconditioner`**: `new_preconditioner(a &Csr, cfg) !Preconditioner`,
   `apply_into(r, mut dst, alias_policy) !`, `kind()`, `dim()`, `min_pivot()`.
   - `.identity`: `dst = r` (square `A` required).
@@ -90,6 +115,6 @@ interop, sparse matrix norms, and algebraic preconditioners (`Preconditioner`).
 
 ## Ownership
 
-`SparseBuilder`, `Coo`, `Csr`, `Csc`, and `Preconditioner` are single-owner
-types with idempotent `destroy()`. `mul_vec` and `to_dense` return owned
-`tensor.Tensor[f64]` values whose callers must call `destroy()`.
+`SparseBuilder`, `Coo`, `Csr`, `Csc`, `SellMatrix`, and `Preconditioner` are
+single-owner types with idempotent `destroy()`. `mul_vec` and `to_dense` return
+owned `tensor.Tensor[f64]` values whose callers must call `destroy()`.

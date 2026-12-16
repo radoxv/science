@@ -14,9 +14,9 @@ bipartite matching.
 | Constant | Code | Category | Trigger |
 | --- | --- | --- | --- |
 | `err_invalid_policy` | `232001` | `invalid_input` | `.unset` policy enum or non-positive capacity/limits |
-| `err_uninitialized` | `232002` | `invalid_input` | Zero-value or destroyed builder, graph, frontier, path, or result |
+| `err_uninitialized` | `232002` | `invalid_input` | Zero-value or destroyed builder, graph, reverse index, frontier, path, or result |
 | `err_invalid_node` | `232003` | `invalid_input` | Invalid or out-of-range node index or zero `NodeId{}` |
-| `err_cross_graph_node` | `232004` | `conflict` | `NodeId` belonging to a different `CsrGraph` instance |
+| `err_cross_graph_node` | `232004` | `conflict` | `NodeId` or `ReverseIndex` belonging to a different `CsrGraph` instance |
 | `err_invalid_edge` | `232005` | `invalid_input` | Out-of-range endpoint in `add_edge` |
 | `err_duplicate_edge` | `232006` | `conflict` | Duplicate edge under `DuplicateEdgePolicy.reject` |
 | `err_self_loop_denied` | `232007` | `invalid_input` | Self-loop `(u, u)` under `SelfLoopPolicy.reject` |
@@ -45,7 +45,8 @@ bipartite matching.
 - **`SelfLoopPolicy`**: `.unset`, `.reject`, `.allow`.
 - **`WeightPolicy`**: `.unset`, `.non_negative_only`, `.allow_negative`.
 - **`ShortestPathAlgorithm`**: `.unset`, `.bfs_unweighted`, `.dijkstra`,
-  `.bellman_ford`, `.dag_dp`, `.zero_one_bfs`, `.dial_buckets`.
+  `.bellman_ford`, `.dag_dp`, `.zero_one_bfs`, `.dial_buckets`,
+  `.bfs_direction_optimizing`.
 - **`ComponentKind`**: `.unset`, `.connected`, `.weakly_connected`,
   `.strongly_connected`.
 - **`NodeId`**: opaque stack handle carrying `{ graph_id u64, idx int }` with
@@ -60,12 +61,23 @@ bipartite matching.
   bounded memory (`new_frontier(max_nodes, capacity) !`, `push`,
   `try_push(idx) !FrontierPushOutcome`, `pop`, `contains`, `len`, `cap`,
   `clear`, `destroy`).
-- **`ShortestPathConfig`**: `{ algorithm ShortestPathAlgorithm, max_relaxations resources.Limit, max_weight ?int }`
+- **`BfsDirectionConfig`**: `{ alpha int, beta int, max_relaxations resources.Limit }`
+  (`validate() !`, `strict_direction_optimizing_bfs_config()` with `alpha = 14`,
+  `beta = 24`, unlimited inspections): explicit Beamer direction-optimizing BFS
+  switching thresholds and edge-inspection budget.
+- **`BfsReport`**: `{ reached_count int, inspected_edges u64, top_down_levels int, bottom_up_levels int }`:
+  pure-value traversal summary.
+- **`ReverseIndex`**: single-owner incoming-adjacency CSR index bound to a
+  specific `CsrGraph` (`graph_id`, `version`), with `is_valid()`, `graph_id()`,
+  `version()`, `node_count()`, `in_degree(node) !int`, and idempotent `destroy()`.
+- **`ShortestPathConfig`**: `{ algorithm ShortestPathAlgorithm, max_relaxations resources.Limit, max_weight ?int, bfs_alpha ?int, bfs_beta ?int }`
   (`validate() !` rejects `.unset` algorithm, `.unset` limit, missing/negative/over-cap
-  `max_weight` on `.dial_buckets`, and non-`none` `max_weight` on other algorithms).
-  Presets: `strict_dijkstra_config()`, `strict_bellman_ford_config()`,
+  `max_weight` on `.dial_buckets`, missing/non-positive `bfs_alpha`/`bfs_beta`
+  on `.bfs_direction_optimizing`, and algorithm-specific parameters on other
+  algorithms). Presets: `strict_dijkstra_config()`, `strict_bellman_ford_config()`,
   `strict_dag_dp_config()`, `strict_bfs_config()`, `strict_zero_one_bfs_config()`,
-  and `strict_dial_config(max_weight int) !`.
+  `strict_dial_config(max_weight int) !`, `strict_bfs_direction_optimizing_config()`,
+  and `strict_bfs_direction_optimizing_config_with(alpha, beta, max_relaxations) !`.
 - **`Path`**: owning shortest-path result (`is_valid()`, `is_reachable()`,
   `len()`, `node_at(i) !NodeId`, `copy_nodes_into(mut dst) !int`,
   `total_cost() !f64`, `algorithm()`, `relaxed_edges()`, `destroy()`).
@@ -81,15 +93,29 @@ bipartite matching.
 - **`CsrGraph`**: `node(index) !NodeId`, `node_count()`, `edge_count()`,
   `out_degree(node) !int`, `copy_neighbors_into(mut dst, node) !int`,
   `has_edge(src, dst) !bool`, `analyze_topology(ctx) !Topology`,
+  `build_reverse_index(ctx) !ReverseIndex`,
   `bfs_distances_into(ctx, source, mut frontier, mut dst) !int`,
-  `shortest_path(ctx, source, target, cfg) !Path` (Bellman-Ford rejects only
-  source-reachable negative cycles; `.zero_one_bfs` runs in $O(V + E)$ with a
-  fixed preallocated circular deque of capacity $2V$ for finite integer weights
-  in $\{0, 1\}$; `.dial_buckets` runs in worst-case $O(E + V \cdot (W + 1))$
-  time — classically $O(E + V \cdot W)$ for $W \ge 1$ — and $O(V + W)$ space
-  using $W + 1$ intrusive circular doubly-linked buckets for finite integer
-  weights in $[0, W]$ with $0 \le W \le \text{max\_dial\_bucket\_weight}$,
-  with defence-in-depth checked distance addition bounded by $2^{53}$),
+  `bfs_distances_direction_optimizing_into(ctx, source, mut dst, cfg) !BfsReport`,
+  `bfs_distances_direction_optimizing_with_reverse_into(ctx, source, rev, mut dst, cfg) !BfsReport`,
+  `shortest_path(ctx, source, target, cfg) !Path`,
+  `shortest_path_with_reverse(ctx, source, target, rev, cfg) !Path`
+  (Bellman-Ford rejects only source-reachable negative cycles; `.zero_one_bfs`
+  runs in $O(V + E)$ with a fixed preallocated circular deque of capacity $2V$
+  for finite integer weights in $\{0, 1\}$; `.dial_buckets` runs in worst-case
+  $O(E + V \cdot (W + 1))$ time — classically $O(E + V \cdot W)$ for $W \ge 1$
+  — and $O(V + W)$ space using $W + 1$ intrusive circular doubly-linked buckets
+  for finite integer weights in $[0, W]$ with
+  $0 \le W \le \text{max\_dial\_bucket\_weight}$, with defence-in-depth checked
+  distance addition bounded by $2^{53}$; `.bfs_direction_optimizing` switches
+  top-down $\leftrightarrow$ bottom-up using overflow-free Beamer rules
+  $m_f > m_u / \alpha$ on strictly growing frontiers and $n_f \cdot \beta < n$
+  on non-growing frontiers, reusing forward CSR on undirected graphs, lazily
+  allocating bitmaps and directed reverse CSR only when bottom-up triggers,
+  probing `target` first in bottom-up mode, selecting minimum-index incoming
+  predecessors deterministically, and strictly enforcing `max_relaxations`
+  across traversal edge inspections in both directions — excluding optional
+  one-time $O(V + E)$ lazy reverse-index construction on directed graphs without
+  a pre-built `ReverseIndex`),
   `topological_sort(ctx) !TopoOrder`,
   `components(ctx, kind) !Components`,
   `bipartite_matching(ctx) !Matching` (requires `.undirected`, failing closed
