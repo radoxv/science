@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/science` are documented in this file.
 
-## [Unreleased]
-
+## 0.3.1
 - Harden `science.sparse` compressed-pointer and norm workspace bounds
   (`new_csr`, `new_csc`, `new_csr_from_dense`, `Csr.transpose`, `Csr.to_csc`,
   `Csc.to_csr`, `Coo.to_csr`, `Coo.to_csc`, `SparseBuilder.build_csr`,
