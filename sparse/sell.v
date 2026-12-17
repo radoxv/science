@@ -94,10 +94,12 @@ mut:
 
 fn checked_sell_slice_dims(n_rows int, c_height int) !(int, int) {
 	num := memory.checked_add_u64(u64(n_rows), u64(c_height - 1)) or {
+		errors.destroy_error(err)
 		return errors.new_literal(err_overflow, .invalid_input, 'sell slice count overflow')
 	}
 	n_slices_u64 := num / u64(c_height)
 	padded_u64 := memory.checked_mul_u64(n_slices_u64, u64(c_height)) or {
+		errors.destroy_error(err)
 		return errors.new_literal(err_overflow, .invalid_input, 'sell padded row count overflow')
 	}
 	if n_slices_u64 > u64(max_int - 1) || padded_u64 > u64(max_int) {
@@ -233,9 +235,11 @@ pub fn new_sell_from_csr(src &Csr, cfg SellConfig) !SellMatrix {
 			maxp[s] = max_l
 		}
 		slice_slots := memory.checked_mul_u64(u64(max_l), u64(c_h)) or {
+			errors.destroy_error(err)
 			return errors.new_literal(err_overflow, .invalid_input, 'sell slice slot count overflow')
 		}
 		total_u64 = memory.checked_add_u64(total_u64, slice_slots) or {
+			errors.destroy_error(err)
 			return errors.new_literal(err_overflow, .invalid_input, 'sell total slot count overflow')
 		}
 	}
@@ -997,7 +1001,8 @@ pub fn (m &SellMatrix) to_csr() !Csr {
 	if !m.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized sell matrix')
 	}
-	mut rp := alloc_buf[int](m.n_rows + 1)!
+	ptr_len := checked_compressed_ptr_len(m.n_rows)!
+	mut rp := alloc_buf[int](ptr_len)!
 	mut ok := false
 	defer {
 		if !ok {

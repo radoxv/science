@@ -265,7 +265,8 @@ pub fn (r &RunReport) failure_category() errors.Code {
 	return if r.is_valid() { r.fail_cat } else { .unknown }
 }
 
-// replicates_attempted returns the total replicates started.
+// replicates_attempted returns the total replicates started (may exceed
+// `replicates_succeeded() + replicates_failed()` by 1 when canceled during a replicate callback).
 pub fn (r &RunReport) replicates_attempted() int {
 	return if r.is_valid() { r.rep_attempted } else { 0 }
 }
@@ -421,9 +422,12 @@ mut:
 }
 
 // new_experiment_meters registers the 3 standard experiment instruments on `reg`
-// (`science_experiments_trials_total`, `science_experiments_failures_total`,
-// `science_experiments_duration_ms`). For shared registries or repeated adapters,
-// register handles once and use `new_experiment_meters_from_handles`.
+// (`science_experiments_duration_ms`, `science_experiments_trials_total`,
+// `science_experiments_failures_total`). Because `observe.meters.MeterRegistry`
+// registers instruments sequentially without public capacity reservation or
+// rollback, convenience registration is non-atomic if `reg` exhausts `max_metrics`
+// mid-sequence; for shared registries or strict atomicity, pre-register handles
+// once and use `new_experiment_meters_from_handles`.
 pub fn new_experiment_meters(reg meters.MeterRegistry) !ExperimentMeters {
 	if reg.is_closed() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'closed meter registry')
@@ -446,16 +450,6 @@ pub fn new_experiment_meters(reg meters.MeterRegistry) !ExperimentMeters {
 		errors.destroy_error(err)
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized meter registry')
 	}
-	trials_h := cloned.register_counter('science_experiments_trials_total', '1', 'Total experiment trials executed by status') or {
-		cloned.destroy()
-		errors.destroy_error(err)
-		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to register trials_total counter')
-	}
-	failures_h := cloned.register_counter('science_experiments_failures_total', '1', 'Total failed experiment trials by status') or {
-		cloned.destroy()
-		errors.destroy_error(err)
-		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to register failures_total counter')
-	}
 	bounds := [1.0, 5.0, 10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0, 10000.0]
 	defer {
 		unsafe { bounds.free() }
@@ -466,12 +460,63 @@ pub fn new_experiment_meters(reg meters.MeterRegistry) !ExperimentMeters {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to register duration_ms histogram')
 	}
+	trials_h := cloned.register_counter('science_experiments_trials_total', '1', 'Total experiment trials executed by status') or {
+		cloned.destroy()
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to register trials_total counter')
+	}
+	failures_h := cloned.register_counter('science_experiments_failures_total', '1', 'Total failed experiment trials by status') or {
+		cloned.destroy()
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to register failures_total counter')
+	}
 	return ExperimentMeters{
 		reg:            cloned
 		trials_total:   trials_h
 		failures_total: failures_h
 		duration_ms:    dur_h
 		initialized:    true
+	}
+}
+
+fn verify_counter_belongs_to_registry(reg meters.MeterRegistry, h meters.CounterHandle) ! {
+	bad_lbl := [meters.Label{
+		key:   ''
+		value: ''
+	}]
+	defer {
+		unsafe { bad_lbl.free() }
+	}
+	if _ := reg.counter_add(h, 0, bad_lbl) {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'unexpected counter probe acceptance')
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == meters.err_closed {
+			return errors.new_literal(err_uninitialized, .invalid_input, 'closed meter registry')
+		}
+		if code != meters.err_invalid_label {
+			return errors.new_literal(err_uninitialized, .invalid_input, 'counter handle does not belong to meter registry')
+		}
+	}
+}
+
+fn verify_histogram_belongs_to_registry(reg meters.MeterRegistry, h meters.HistogramHandle) ! {
+	empty_lbls := []meters.Label{}
+	defer {
+		unsafe { empty_lbls.free() }
+	}
+	if _ := reg.histogram_observe(h, math.nan(), empty_lbls) {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'unexpected histogram probe acceptance')
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == meters.err_closed {
+			return errors.new_literal(err_uninitialized, .invalid_input, 'closed meter registry')
+		}
+		if code != meters.err_nan_or_inf {
+			return errors.new_literal(err_uninitialized, .invalid_input, 'histogram handle does not belong to meter registry')
+		}
 	}
 }
 
@@ -487,6 +532,18 @@ pub fn new_experiment_meters_from_handles(reg meters.MeterRegistry, trials_total
 	mut cloned := reg.clone_handle() or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized meter registry')
+	}
+	verify_counter_belongs_to_registry(cloned, trials_total) or {
+		cloned.destroy()
+		return err
+	}
+	verify_counter_belongs_to_registry(cloned, failures_total) or {
+		cloned.destroy()
+		return err
+	}
+	verify_histogram_belongs_to_registry(cloned, duration_ms) or {
+		cloned.destroy()
+		return err
 	}
 	return ExperimentMeters{
 		reg:            cloned
@@ -765,6 +822,7 @@ fn run_single_trial(ctx &bctx.Context, spec ExperimentSpec, trial_idx u64, runne
 		}
 	}
 
+	mut has_failure := false
 	for r := 0; r < spec.n_replicates; r++ {
 		if _ := ctx.check() {
 		} else {
@@ -795,20 +853,48 @@ fn run_single_trial(ctx &bctx.Context, spec ExperimentSpec, trial_idx u64, runne
 			arts:          []Artifact{cap: spec.lim_artifacts}
 			initialized:   true
 		}
+		rep.rep_attempted++
 		if _ := runner(ctx, &t_input, mut t_out, user_data) {
 		} else {
-			rep.rep_attempted++
-			if rep.rep_failed == 0 {
-				rep.fail_code = errors.code_of(err)
-				rep.fail_cat = errors.category_of(err)
-			}
+			err_code := errors.code_of(err)
+			err_cat := errors.category_of(err)
 			errors.destroy_error(err)
 			t_out.destroy()
+			if _ := ctx.check() {
+			} else {
+				ctx_code := errors.code_of(err)
+				errors.destroy_error(err)
+				rep.stat = if ctx_code == bctx.err_deadline_exceeded {
+					RunStatus.deadline_exceeded
+				} else {
+					RunStatus.canceled
+				}
+				break
+			}
+			if !has_failure {
+				rep.fail_code = err_code
+				rep.fail_cat = err_cat
+				has_failure = true
+			}
 			rep.rep_failed++
 			if spec.rep_fail_pol == .stop_on_first_failure {
 				break
 			}
 			continue
+		}
+
+		// Honor cancellation/deadline triggered during callback before checking aggregate limits.
+		if _ := ctx.check() {
+		} else {
+			ctx_code := errors.code_of(err)
+			errors.destroy_error(err)
+			t_out.destroy()
+			rep.stat = if ctx_code == bctx.err_deadline_exceeded {
+				RunStatus.deadline_exceeded
+			} else {
+				RunStatus.canceled
+			}
+			break
 		}
 
 		// Check aggregate limits before committing replicate outputs.
@@ -825,10 +911,10 @@ fn run_single_trial(ctx &bctx.Context, spec ExperimentSpec, trial_idx u64, runne
 			}
 		}
 		if limit_hit {
-			rep.rep_attempted++
-			if rep.rep_failed == 0 {
+			if !has_failure {
 				rep.fail_code = err_limit_exceeded
 				rep.fail_cat = .limit_exceeded
+				has_failure = true
 			}
 			t_out.destroy()
 			rep.rep_failed++
@@ -838,7 +924,6 @@ fn run_single_trial(ctx &bctx.Context, spec ExperimentSpec, trial_idx u64, runne
 			continue
 		}
 
-		rep.rep_attempted++
 		rep.rep_succeeded++
 		for m in t_out.metrics {
 			bidx := find_bucket_idx(buckets, m.name)
@@ -883,16 +968,24 @@ fn run_single_trial(ctx &bctx.Context, spec ExperimentSpec, trial_idx u64, runne
 			0.0
 		}
 		if mean_failed {
-			rep.stat = .failed
-			if rep.fail_code == 0 {
-				rep.fail_code = err_nan_or_inf
-				rep.fail_cat = .invalid_input
+			if rep.stat == .succeeded {
+				rep.stat = .failed
+				if !has_failure {
+					rep.fail_code = err_nan_or_inf
+					rep.fail_cat = .invalid_input
+					has_failure = true
+				}
 			}
 			continue
 		}
 		mut min_v := buckets[i].values[0]
 		mut max_v := buckets[i].values[0]
 		for v in buckets[i].values {
+			if math.is_nan(v) {
+				min_v = v
+				max_v = v
+				break
+			}
 			if v < min_v {
 				min_v = v
 			}
@@ -919,10 +1012,13 @@ fn run_single_trial(ctx &bctx.Context, spec ExperimentSpec, trial_idx u64, runne
 				0.0
 			}
 			if var_failed {
-				rep.stat = .failed
-				if rep.fail_code == 0 {
-					rep.fail_code = err_nan_or_inf
-					rep.fail_cat = .invalid_input
+				if rep.stat == .succeeded {
+					rep.stat = .failed
+					if !has_failure {
+						rep.fail_code = err_nan_or_inf
+						rep.fail_cat = .invalid_input
+						has_failure = true
+					}
 				}
 				continue
 			}

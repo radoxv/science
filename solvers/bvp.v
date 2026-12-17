@@ -37,6 +37,11 @@ pub fn (p Poisson1dProblem) validate() ! {
 	if n_u64 > (u64(max_int) - 2) / 3 {
 		return errors.new_literal(err_overflow, .invalid_input, 'poisson 1d grid size overflows sparse entry count')
 	}
+	nnz := 3 * p.interior_nodes - 2
+	if !memory.check_array_metadata_cap(nnz, u64(sizeof(f64)))
+		|| !memory.check_array_metadata_cap(p.interior_nodes + 2, u64(sizeof(f64))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'poisson 1d grid size overflows buffer byte capacity')
+	}
 	if p.rhs == unsafe { nil } {
 		return errors.new_literal(err_nil_callback, .invalid_input, 'poisson 1d rhs callback cannot be nil')
 	}
@@ -117,7 +122,8 @@ pub fn assemble_poisson_1d_into(prob Poisson1dProblem, mut dst []f64) !sparse.Cs
 	}
 	inv_h := 1.0 / h
 	inv_h2 := inv_h * inv_h
-	if !math.is_finite(inv_h) || !math.is_finite(inv_h2) || inv_h2 == 0.0 {
+	diag := 2.0 * inv_h2
+	if !math.is_finite(inv_h) || !math.is_finite(inv_h2) || !math.is_finite(diag) || inv_h2 == 0.0 {
 		return errors.new_literal(err_overflow, .invalid_input, 'poisson 1d grid spacing squared overflows or underflows to zero')
 	}
 	mut rhs_tmp := []f64{len: n, init: 0.0}
@@ -135,8 +141,17 @@ pub fn assemble_poisson_1d_into(prob Poisson1dProblem, mut dst []f64) !sparse.Cs
 		}
 		rhs_tmp[i] = fi
 	}
-	rhs_tmp[0] += prob.u_left * inv_h2
-	rhs_tmp[n - 1] += prob.u_right * inv_h2
+	left_term := prob.u_left * inv_h2
+	right_term := prob.u_right * inv_h2
+	if !math.is_finite(left_term) || !math.is_finite(right_term) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite poisson 1d boundary contribution')
+	}
+	if n == 1 {
+		rhs_tmp[0] = sum3_compensated(rhs_tmp[0], left_term, right_term)!
+	} else {
+		rhs_tmp[0] += left_term
+		rhs_tmp[n - 1] += right_term
+	}
 	if !math.is_finite(rhs_tmp[0]) || !math.is_finite(rhs_tmp[n - 1]) {
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite poisson 1d boundary contribution')
 	}
@@ -152,7 +167,6 @@ pub fn assemble_poisson_1d_into(prob Poisson1dProblem, mut dst []f64) !sparse.Cs
 			vals.free()
 		}
 	}
-	diag := 2.0 * inv_h2
 	off := -inv_h2
 	mut pos := 0
 	for i := 0; i < n; i++ {

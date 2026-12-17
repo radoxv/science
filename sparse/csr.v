@@ -30,10 +30,11 @@ pub fn new_csr(rows int, cols int, row_ptr []int, col_idx []int, values []f64, n
 	if rows <= 0 || cols <= 0 {
 		return errors.new_literal(err_invalid_shape, .invalid_input, 'sparse matrix dimensions must be positive')
 	}
+	ptr_len := checked_compressed_ptr_len(rows)!
 	if nan_policy == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset nan policy')
 	}
-	if row_ptr.len != rows + 1 || col_idx.len != values.len {
+	if row_ptr.len != ptr_len || col_idx.len != values.len {
 		return errors.new_literal(err_invalid_structure, .invalid_input, 'invalid csr array lengths')
 	}
 	nnz := col_idx.len
@@ -132,7 +133,8 @@ pub fn new_csr_from_dense(view tensor.TensorView[f64], drop_tol f64, nan_policy 
 	if rows <= 0 || cols <= 0 {
 		return errors.new_literal(err_invalid_shape, .invalid_input, 'dense view dimensions must be positive')
 	}
-	mut rp := alloc_buf[int](rows + 1)!
+	ptr_len := checked_compressed_ptr_len(rows)!
+	mut rp := alloc_buf[int](ptr_len)!
 	mut ok := false
 	defer {
 		if !ok {
@@ -520,6 +522,9 @@ pub fn (m &Csr) norm(kind linalg.NormKind, nan_policy kernels.NanPolicy) !f64 {
 	}
 	match kind {
 		.l1 {
+			if !memory.check_array_metadata_cap(m.n_cols, u64(sizeof(f64))) {
+				return errors.new_literal(err_overflow, .invalid_input, 'sparse norm workspace size overflow')
+			}
 			mut col_sums := []f64{len: m.n_cols, init: 0.0}
 			defer {
 				unsafe { col_sums.free() }
@@ -618,7 +623,8 @@ pub fn (m &Csr) norm(kind linalg.NormKind, nan_policy kernels.NanPolicy) !f64 {
 }
 
 fn (m &Csr) scatter_columns_into_compressed() !(memory.Buffer[int], memory.Buffer[int], memory.Buffer[f64], bool) {
-	mut cp := alloc_buf[int](m.n_cols + 1)!
+	ptr_len := checked_compressed_ptr_len(m.n_cols)!
+	mut cp := alloc_buf[int](ptr_len)!
 	mut ok := false
 	defer {
 		if !ok {

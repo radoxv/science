@@ -115,6 +115,74 @@ fn norm_l2_f64(a []f64, nan_policy kernels.NanPolicy) !f64 {
 	return res
 }
 
+fn checked_f64_workspace_len(a int, b int) !int {
+	if a <= 0 || b <= 0 {
+		return errors.new_literal(err_overflow, .invalid_input, 'solver workspace size overflow')
+	}
+	prod := memory.checked_mul_u64(u64(a), u64(b)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'solver workspace size overflow')
+	}
+	if prod > u64(max_int) || !memory.check_array_metadata_cap(int(prod), u64(sizeof(f64))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'solver workspace size overflow')
+	}
+	return int(prod)
+}
+
+@[inline]
+fn two_sum(a f64, b f64) (f64, f64) {
+	s := a + b
+	v := s - a
+	e := (a - (s - v)) + (b - v)
+	return s, e
+}
+
+fn sum3_compensated(a f64, b f64, c f64) !f64 {
+	if !math.is_finite(a) || !math.is_finite(b) || !math.is_finite(c) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite compensated sum term')
+	}
+	// Order by descending magnitude: |x0| >= |x1| >= |x2|.
+	mut x0 := a
+	mut x1 := b
+	mut x2 := c
+	if math.abs(x1) > math.abs(x0) {
+		tmp := x0
+		x0 = x1
+		x1 = tmp
+	}
+	if math.abs(x2) > math.abs(x1) {
+		tmp := x1
+		x1 = x2
+		x2 = tmp
+	}
+	if math.abs(x1) > math.abs(x0) {
+		tmp := x0
+		x0 = x1
+		x1 = tmp
+	}
+	// Pair x0 with an opposite-sign term first so cancellation happens before any overflow.
+	mut first := x0
+	mut second := x1
+	mut third := x2
+	if (x0 > 0.0) == (x1 > 0.0) && x2 != 0.0 && (x0 > 0.0) != (x2 > 0.0) {
+		second = x2
+		third = x1
+	}
+	s0, e0 := two_sum(first, second)
+	if !math.is_finite(s0) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite compensated sum')
+	}
+	s1, e1 := two_sum(s0, third)
+	if !math.is_finite(s1) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite compensated sum')
+	}
+	res := s1 + (e0 + e1)
+	if !math.is_finite(res) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite compensated sum')
+	}
+	return res
+}
+
 // SolveStatus classifies solver termination explicitly so callers never conflate
 // non-convergence, breakdown, underflow, or cancellation with `.converged`.
 // Zero value `.unset` fails closed.

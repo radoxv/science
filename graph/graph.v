@@ -330,11 +330,18 @@ fn compare_edges(a &Edge, b &Edge) int {
 	if a.dst > b.dst {
 		return 1
 	}
-	if a.weight < b.weight {
-		return -1
+	a_nan := math.is_nan(a.weight)
+	b_nan := math.is_nan(b.weight)
+	if a_nan != b_nan {
+		return if a_nan { 1 } else { -1 }
 	}
-	if a.weight > b.weight {
-		return 1
+	if !a_nan {
+		if a.weight < b.weight {
+			return -1
+		}
+		if a.weight > b.weight {
+			return 1
+		}
 	}
 	if a.label < b.label {
 		return -1
@@ -348,17 +355,24 @@ fn compare_edges(a &Edge, b &Edge) int {
 fn checked_arc_cap(n_logical int, dir Directedness) !int {
 	if dir == .undirected {
 		cap := memory.checked_mul_u64(u64(n_logical), 2) or {
+			errors.destroy_error(err)
 			return errors.new_literal(err_overflow, .invalid_input, 'undirected arc count overflow')
 		}
-		if cap > u64(max_int) {
+		if cap > u64(max_int) || !memory.check_array_metadata_cap(int(cap), u64(sizeof(Edge))) {
 			return errors.new_literal(err_overflow, .invalid_input, 'arc count overflow')
 		}
 		return int(cap)
+	}
+	if !memory.check_array_metadata_cap(n_logical, u64(sizeof(Edge))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'arc count overflow')
 	}
 	return n_logical
 }
 
 fn alloc_csr_graph(gid u64, dir Directedness, n int, n_edges int, n_arcs int, has_neg bool, has_loops bool, has_non_finite bool, has_non_int bool, max_w f64) !CsrGraph {
+	if n == max_int || !memory.check_array_metadata_cap(n + 1, u64(sizeof(int))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'graph node count overflow')
+	}
 	mut g := CsrGraph{
 		gid:            gid
 		ver:            1
@@ -417,8 +431,14 @@ pub fn (b &GraphBuilder) build() !CsrGraph {
 	if !b.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized graph builder')
 	}
-	gid := next_graph_id()!
 	n := b.cfg.node_count
+	if n == max_int || !memory.check_array_metadata_cap(n + 1, u64(sizeof(int))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'graph node count overflow')
+	}
+	if b.count > 0 && !memory.check_array_metadata_cap(b.count, u64(sizeof(Edge))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'edge staging workspace overflow')
+	}
+	gid := next_graph_id()!
 	if b.count == 0 {
 		g := alloc_csr_graph(gid, b.cfg.directedness, n, 0, 0, false, false, false, false,
 			0.0)!

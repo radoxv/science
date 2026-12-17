@@ -279,6 +279,19 @@ mut:
 	cb_failed bool
 }
 
+@[inline]
+fn aug_lag_active_term(li f64, rho f64, ci f64) f64 {
+	// 2 * min_normal (2^-1021): halving an operand above this threshold is exact.
+	two_min_norm := math.f64_from_bits(u64(0x0020000000000000))
+	if math.abs(rho) >= two_min_norm {
+		return ci * math.fma(0.5 * rho, ci, li)
+	}
+	if math.abs(ci) >= two_min_norm {
+		return ci * math.fma(rho, 0.5 * ci, li)
+	}
+	return ci * (li + 0.5 * (rho * ci))
+}
+
 fn aug_lag_eval_fn(x []f64, mut grad []f64, user_data voidptr) !f64 {
 	mut st := unsafe { &AugLagState(user_data) }
 	n := st.n_vars
@@ -306,15 +319,15 @@ fn aug_lag_eval_fn(x []f64, mut grad []f64, user_data voidptr) !f64 {
 		li := st.lambda[i]
 		mut mult := 0.0
 		if st.rels[i] == .eq {
-			aug += li * ci + 0.5 * rho * ci * ci
-			mult = li + rho * ci
+			aug += aug_lag_active_term(li, rho, ci)
+			mult = math.fma(rho, ci, li)
 		} else {
-			t := li + rho * ci
+			t := math.fma(rho, ci, li)
 			if t > 0.0 {
-				aug += 0.5 * (t * t - li * li) / rho
+				aug += aug_lag_active_term(li, rho, ci)
 				mult = t
 			} else {
-				aug += -0.5 * (li * li) / rho
+				aug += -0.5 * (li / rho) * li
 				mult = 0.0
 			}
 		}
@@ -322,6 +335,12 @@ fn aug_lag_eval_fn(x []f64, mut grad []f64, user_data voidptr) !f64 {
 		for j := 0; j < n; j++ {
 			grad[j] += mult * st.c_jac[row_off + j]
 		}
+	}
+	if st.nan_policy == .reject {
+		if !math.is_finite(aug) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite augmented objective')
+		}
+		validate_finite_slice(grad, .reject)!
 	}
 	return aug
 }
@@ -332,6 +351,9 @@ fn kkt_proj_grad_norm(n int, x []f64, lowers []f64, uppers []f64, g []f64) f64 {
 		li := lowers[i]
 		ui := uppers[i]
 		gi := g[i]
+		if !math.is_finite(gi) {
+			return math.nan()
+		}
 		mut viol := 0.0
 		if li == ui {
 			viol = 0.0
@@ -363,13 +385,7 @@ pub fn solve_constrained(ctx &bctx.Context, problem &ConstrainedProblem, x0 []f6
 	}
 	validate_finite_slice(x0, cfg.nan_policy)!
 
-	c_jac_len_u64 := memory.checked_mul_u64(u64(m), u64(n)) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_overflow, .invalid_input, 'constrained jacobian size overflow')
-	}
-	if c_jac_len_u64 > u64(max_int) {
-		return errors.new_literal(err_overflow, .invalid_input, 'constrained jacobian size overflow')
-	}
+	c_jac_len := checked_f64_workspace_len(m, n)!
 
 	mut lowers := []f64{len: n, init: 0.0}
 	mut uppers := []f64{len: n, init: 0.0}
@@ -379,7 +395,7 @@ pub fn solve_constrained(ctx &bctx.Context, problem &ConstrainedProblem, x0 []f6
 	mut grad_f := []f64{len: n, init: 0.0}
 	mut grad_l := []f64{len: n, init: 0.0}
 	mut c_vals := []f64{len: m, init: 0.0}
-	mut c_jac := []f64{len: int(c_jac_len_u64), init: 0.0}
+	mut c_jac := []f64{len: c_jac_len, init: 0.0}
 	defer {
 		unsafe {
 			lowers.free()
@@ -469,6 +485,7 @@ pub fn solve_constrained(ctx &bctx.Context, problem &ConstrainedProblem, x0 []f6
 				initialized: true
 			}
 		}
+		state.cb_failed = false
 		mut inner_sol := optimize.minimize(ctx, &box_obj, x, inner_cfg) or {
 			code := errors.code_of(err)
 			errors.destroy_error(err)
@@ -582,13 +599,13 @@ pub fn solve_constrained(ctx &bctx.Context, problem &ConstrainedProblem, x0 []f6
 		for i := 0; i < m; i++ {
 			ci := c_vals[i]
 			if rels[i] == .eq {
-				state.lambda[i] = state.lambda[i] + state.rho * ci
+				state.lambda[i] = math.fma(state.rho, ci, state.lambda[i])
 				v := math.abs(ci)
 				if v > max_viol {
 					max_viol = v
 				}
 			} else {
-				state.lambda[i] = math.max(0.0, state.lambda[i] + state.rho * ci)
+				state.lambda[i] = math.max(0.0, math.fma(state.rho, ci, state.lambda[i]))
 				v := math.max(0.0, ci)
 				if v > max_viol {
 					max_viol = v
@@ -616,6 +633,27 @@ pub fn solve_constrained(ctx &bctx.Context, problem &ConstrainedProblem, x0 []f6
 			grad_l[j] = gl
 		}
 		kkt_norm := kkt_proj_grad_norm(n, x, lowers, uppers, grad_l)
+		mut cs_ok := true
+		for i := 0; i < m; i++ {
+			if rels[i] == .le {
+				cs := math.abs(state.lambda[i] * c_vals[i])
+				if !math.is_finite(cs) {
+					return ConstrainedSolution{
+						rep:         SolveReport{
+							status:      .non_finite
+							iterations:  outer
+							evaluations: state.evals
+						}
+						n_vars:      n
+						n_cons:      m
+						initialized: true
+					}
+				}
+				if !cfg.constraint_tol.is_satisfied(cs, 1.0 + math.abs(state.lambda[i])) {
+					cs_ok = false
+				}
+			}
+		}
 		if !math.is_finite(max_viol) || !math.is_finite(kkt_norm) {
 			return ConstrainedSolution{
 				rep:         SolveReport{
@@ -629,7 +667,7 @@ pub fn solve_constrained(ctx &bctx.Context, problem &ConstrainedProblem, x0 []f6
 			}
 		}
 		kkt_tol := math.max(cfg.inner_grad_tol * 1000.0, cfg.constraint_tol.abs_tol)
-		if cfg.constraint_tol.is_satisfied(max_viol, 1.0) && kkt_norm <= kkt_tol {
+		if cfg.constraint_tol.is_satisfied(max_viol, 1.0) && kkt_norm <= kkt_tol && cs_ok {
 			mut x_buf := alloc_buf[f64](n)!
 			mut ok := false
 			defer {

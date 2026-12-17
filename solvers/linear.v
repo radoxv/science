@@ -177,6 +177,208 @@ fn apply_opt_precond(has_precond bool, precond_ptr voidptr, r []f64, mut z []f64
 	return true
 }
 
+fn cg_exp_grow_compress(mut e []f64, e_len int, b f64) int {
+	if b == 0.0 {
+		return e_len
+	}
+	mut q := b
+	mut k := 0
+	for i := 0; i < e_len; i++ {
+		a := e[i]
+		s := q + a
+		v := s - q
+		err := (q - (s - v)) + (a - v)
+		if err != 0.0 && k < e.len {
+			e[k] = err
+			k++
+		}
+		q = s
+	}
+	if q != 0.0 && k < e.len {
+		e[k] = q
+		k++
+	}
+	if k <= 1 {
+		return k
+	}
+	mut q_top := e[k - 1]
+	mut bottom := k - 1
+	for i := k - 2; i >= 0; i-- {
+		a := e[i]
+		s := q_top + a
+		v := s - q_top
+		err := (q_top - (s - v)) + (a - v)
+		if err != 0.0 {
+			e[bottom] = s
+			bottom--
+			q_top = err
+		} else {
+			q_top = s
+		}
+	}
+	e[bottom] = q_top
+	mut top := 0
+	mut q_bot := e[bottom]
+	for i := bottom + 1; i < k; i++ {
+		a := e[i]
+		s := a + q_bot
+		v := s - a
+		err := (a - (s - v)) + (q_bot - v)
+		if err != 0.0 {
+			e[top] = err
+			top++
+		}
+		q_bot = s
+	}
+	if q_bot != 0.0 {
+		e[top] = q_bot
+		top++
+	}
+	return top
+}
+
+// cg_exact_curvature_is_positive decides the exact mathematical sign of p^T A p
+// (treating stored binary64 entries of A and p as exact rationals) using FMA
+// error-free triple products and exponent-banded Shewchuk expansions across the
+// full IEEE-754 binary64 exponent span. Returns true iff exact p^T A p > 0 so
+// CG classifies rounding/underflow cancellation on SPD systems as .breakdown
+// and true non-positive curvature (<= 0) as .not_spd.
+fn cg_exact_curvature_is_positive(a &sparse.Csr, p []f64) bool {
+	n := p.len
+	if n <= 0 {
+		return false
+	}
+	mut row_cols := []int{len: n, init: 0}
+	mut row_vals := []f64{len: n, init: 0.0}
+	mut exp_buf := []f64{len: 64, init: 0.0}
+	defer {
+		unsafe {
+			row_cols.free()
+			row_vals.free()
+			exp_buf.free()
+		}
+	}
+	mut e_cap := 1000000
+	mut e_len := 0
+	mut cur_shift := 0
+	for _ in 0 .. 12 {
+		// Find maximum triple-product exponent e_tot < e_cap among all nonzero (i, j) terms.
+		mut has_term := false
+		mut band_max := -1000000
+		for i := 0; i < n; i++ {
+			pi := p[i]
+			if pi == 0.0 {
+				continue
+			}
+			if !math.is_finite(pi) {
+				return false
+			}
+			_, ei := math.frexp(pi)
+			cnt := a.copy_row_into(mut row_cols, mut row_vals, i) or {
+				errors.destroy_error(err)
+				return false
+			}
+			for k := 0; k < cnt; k++ {
+				j := row_cols[k]
+				aij := row_vals[k]
+				pj := p[j]
+				if aij == 0.0 || pj == 0.0 {
+					continue
+				}
+				if !math.is_finite(aij) || !math.is_finite(pj) {
+					return false
+				}
+				_, ej := math.frexp(pj)
+				_, ea := math.frexp(aij)
+				et := ei + ej + ea
+				if et < e_cap && (!has_term || et > band_max) {
+					has_term = true
+					band_max = et
+				}
+			}
+		}
+		if !has_term {
+			return e_len > 0 && exp_buf[e_len - 1] > 0.0
+		}
+		// If the accumulated expansion already dominates all remaining terms (< band_max),
+		// its top limb strictly determines the exact sign of p^T A p.
+		if e_len > 0 {
+			_, top_e := math.frexp(exp_buf[e_len - 1])
+			top_true_exp := top_e - cur_shift
+			if top_true_exp > band_max + 64 {
+				return exp_buf[e_len - 1] > 0.0
+			}
+		}
+		new_shift := 500 - band_max
+		if e_len > 0 {
+			delta_sh := new_shift - cur_shift
+			for i := 0; i < e_len; i++ {
+				exp_buf[i] = math.ldexp(exp_buf[i], delta_sh)
+			}
+		}
+		cur_shift = new_shift
+		band_lo := band_max - 850
+		mut has_below := false
+		mut next_max := -1000000
+		for i := 0; i < n; i++ {
+			pi := p[i]
+			if pi == 0.0 {
+				continue
+			}
+			mi, ei := math.frexp(pi)
+			cnt := a.copy_row_into(mut row_cols, mut row_vals, i) or {
+				errors.destroy_error(err)
+				return false
+			}
+			for k := 0; k < cnt; k++ {
+				j := row_cols[k]
+				aij := row_vals[k]
+				pj := p[j]
+				if aij == 0.0 || pj == 0.0 {
+					continue
+				}
+				mj, ej := math.frexp(pj)
+				ma, ea := math.frexp(aij)
+				et := ei + ej + ea
+				if et >= e_cap {
+					continue
+				}
+				if et < band_lo {
+					if !has_below || et > next_max {
+						has_below = true
+						next_max = et
+					}
+					continue
+				}
+				// Exact 4-part triple product: (mi * mj) * ma with FMA (all normal in [-1, 1]).
+				u_hi := mi * mj
+				u_lo := math.fma(mi, mj, -u_hi)
+				v1_hi := u_hi * ma
+				v1_lo := math.fma(u_hi, ma, -v1_hi)
+				v2_hi := u_lo * ma
+				v2_lo := math.fma(u_lo, ma, -v2_hi)
+				sh := et + cur_shift
+				e_len = cg_exp_grow_compress(mut exp_buf, e_len, math.ldexp(v1_hi, sh))
+				e_len = cg_exp_grow_compress(mut exp_buf, e_len, math.ldexp(v1_lo, sh))
+				e_len = cg_exp_grow_compress(mut exp_buf, e_len, math.ldexp(v2_hi, sh))
+				e_len = cg_exp_grow_compress(mut exp_buf, e_len, math.ldexp(v2_lo, sh))
+			}
+		}
+		if !has_below {
+			return e_len > 0 && exp_buf[e_len - 1] > 0.0
+		}
+		if e_len > 0 {
+			_, top_e := math.frexp(exp_buf[e_len - 1])
+			top_true_exp := top_e - cur_shift
+			if top_true_exp > next_max + 64 {
+				return exp_buf[e_len - 1] > 0.0
+			}
+		}
+		e_cap = band_lo
+	}
+	return e_len > 0 && exp_buf[e_len - 1] > 0.0
+}
+
 fn solve_cg_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_precond bool, precond_ptr voidptr, b []f64, mut x []f64, norm_b f64, init_res f64, init_rel f64, mut dst []f64) !SolveReport {
 	n := x.len
 	spmv_cfg := sparse.SpMvConfig{
@@ -225,6 +427,13 @@ fn solve_cg_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_precond b
 	}
 	mut rz := dot_f64(r, z, s.cfg.nan_policy) or {
 		errors.destroy_error(err)
+		return SolveReport{
+			status:       .non_finite
+			residual_l2:  init_res
+			rel_residual: init_rel
+		}
+	}
+	if !math.is_finite(rz) {
 		return SolveReport{
 			status:       .non_finite
 			residual_l2:  init_res
@@ -284,9 +493,19 @@ fn solve_cg_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_precond b
 				rel_residual: last_rel
 			}
 		}
-		if p_ap <= 0.0 {
+		if !math.is_finite(p_ap) {
 			return SolveReport{
-				status:       .not_spd
+				status:       .non_finite
+				iterations:   iter
+				evaluations:  evals
+				residual_l2:  last_res
+				rel_residual: last_rel
+			}
+		}
+		if p_ap <= 0.0 {
+			is_exact_pos := cg_exact_curvature_is_positive(a, p)
+			return SolveReport{
+				status:       if is_exact_pos { SolveStatus.breakdown } else { SolveStatus.not_spd }
 				iterations:   iter
 				evaluations:  evals
 				residual_l2:  last_res
@@ -355,9 +574,27 @@ fn solve_cg_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_precond b
 				rel_residual: rel
 			}
 		}
+		if !math.is_finite(rz_new) {
+			return SolveReport{
+				status:       .non_finite
+				iterations:   iter
+				evaluations:  evals
+				residual_l2:  res
+				rel_residual: rel
+			}
+		}
 		if rz_new < 0.0 {
 			return SolveReport{
 				status:       .not_spd
+				iterations:   iter
+				evaluations:  evals
+				residual_l2:  res
+				rel_residual: rel
+			}
+		}
+		if rz_new == 0.0 {
+			return SolveReport{
+				status:       .breakdown
 				iterations:   iter
 				evaluations:  evals
 				residual_l2:  res
@@ -441,6 +678,13 @@ fn solve_bicgstab_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_pre
 			rel_residual: init_rel
 		}
 	}
+	if !math.is_finite(r0_norm) {
+		return SolveReport{
+			status:       .non_finite
+			residual_l2:  init_res
+			rel_residual: init_rel
+		}
+	}
 	if r0_norm > 0.0 {
 		inv_r0 := 1.0 / r0_norm
 		if math.is_finite(inv_r0) {
@@ -452,8 +696,11 @@ fn solve_bicgstab_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_pre
 			for i := 0; i < n; i++ {
 				r_hat[i] *= scale_up
 			}
-			sn := norm_l2_f64(r_hat, s.cfg.nan_policy) or { 1.0 }
-			if sn > 0.0 && math.is_finite(1.0 / sn) {
+			sn := norm_l2_f64(r_hat, s.cfg.nan_policy) or {
+				errors.destroy_error(err)
+				1.0
+			}
+			if sn > 0.0 && math.is_finite(sn) && math.is_finite(1.0 / sn) {
 				inv_sn := 1.0 / sn
 				for i := 0; i < n; i++ {
 					r_hat[i] *= inv_sn
@@ -483,7 +730,16 @@ fn solve_bicgstab_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_pre
 				rel_residual: last_rel
 			}
 		}
-		if rho == 0.0 || !math.is_finite(rho) {
+		if !math.is_finite(rho) {
+			return SolveReport{
+				status:       .non_finite
+				iterations:   iter
+				evaluations:  evals
+				residual_l2:  last_res
+				rel_residual: last_rel
+			}
+		}
+		if rho == 0.0 {
 			return SolveReport{
 				status:       .breakdown
 				iterations:   iter
@@ -522,7 +778,16 @@ fn solve_bicgstab_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_pre
 				rel_residual: last_rel
 			}
 		}
-		if r_hat_v == 0.0 || !math.is_finite(r_hat_v) {
+		if !math.is_finite(r_hat_v) {
+			return SolveReport{
+				status:       .non_finite
+				iterations:   iter
+				evaluations:  evals
+				residual_l2:  last_res
+				rel_residual: last_rel
+			}
+		}
+		if r_hat_v == 0.0 {
 			return SolveReport{
 				status:       .breakdown
 				iterations:   iter
@@ -598,7 +863,16 @@ fn solve_bicgstab_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_pre
 				rel_residual: rel_h
 			}
 		}
-		if tt == 0.0 || !math.is_finite(tt) {
+		if !math.is_finite(tt) {
+			return SolveReport{
+				status:       .non_finite
+				iterations:   iter
+				evaluations:  evals
+				residual_l2:  res_h
+				rel_residual: rel_h
+			}
+		}
+		if tt == 0.0 {
 			return SolveReport{
 				status:       .breakdown
 				iterations:   iter
@@ -620,7 +894,7 @@ fn solve_bicgstab_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_pre
 		omega := ts / tt
 		if !math.is_finite(omega) {
 			return SolveReport{
-				status:       .breakdown
+				status:       .non_finite
 				iterations:   iter
 				evaluations:  evals
 				residual_l2:  res_h
@@ -702,17 +976,11 @@ fn solve_bicgstab_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_pre
 fn solve_gmres_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_precond bool, precond_ptr voidptr, b []f64, mut x []f64, norm_b f64, init_res f64, init_rel f64, mut dst []f64) !SolveReport {
 	n := x.len
 	m := if s.cfg.restart_dim > n { n } else { s.cfg.restart_dim }
-	v_len_u64 := memory.checked_mul_u64(u64(m) + 1, u64(n)) or {
-		errors.destroy_error(err)
+	if m == max_int {
 		return errors.new_literal(err_overflow, .invalid_input, 'gmres workspace size overflow')
 	}
-	h_len_u64 := memory.checked_mul_u64(u64(m) + 1, u64(m)) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_overflow, .invalid_input, 'gmres workspace size overflow')
-	}
-	if v_len_u64 > u64(max_int) || h_len_u64 > u64(max_int) {
-		return errors.new_literal(err_overflow, .invalid_input, 'gmres workspace size overflow')
-	}
+	v_len := checked_f64_workspace_len(m + 1, n)!
+	h_len := checked_f64_workspace_len(m + 1, m)!
 	spmv_cfg := sparse.SpMvConfig{
 		fp_mode:      s.cfg.fp_mode
 		nan_policy:   s.cfg.nan_policy
@@ -720,8 +988,8 @@ fn solve_gmres_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_precon
 		alpha:        1.0
 		beta:         0.0
 	}
-	mut v_basis := []f64{len: int(v_len_u64), init: 0.0}
-	mut h_mat := []f64{len: int(h_len_u64), init: 0.0}
+	mut v_basis := []f64{len: v_len, init: 0.0}
+	mut h_mat := []f64{len: h_len, init: 0.0}
 	mut cs := []f64{len: m, init: 0.0}
 	mut sn := []f64{len: m, init: 0.0}
 	mut g := []f64{len: m + 1, init: 0.0}
@@ -774,7 +1042,7 @@ fn solve_gmres_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_precon
 		for i := 0; i < n; i++ {
 			r[i] = b[i] - w[i]
 		}
-		beta := norm_l2_f64(r, s.cfg.nan_policy) or {
+		mut beta := norm_l2_f64(r, s.cfg.nan_policy) or {
 			errors.destroy_error(err)
 			return SolveReport{
 				status:       .non_finite
@@ -784,20 +1052,95 @@ fn solve_gmres_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_precon
 				rel_residual: last_rel
 			}
 		}
-		rel_outer := if norm_b > 0.0 { beta / norm_b } else { beta }
-		last_res = beta
-		last_rel = rel_outer
-		if s.cfg.tol.is_satisfied(beta, norm_b) {
-			for i := 0; i < n; i++ {
-				dst[i] = x[i]
-			}
+		if !math.is_finite(beta) {
 			return SolveReport{
-				status:       .converged
+				status:       .non_finite
 				iterations:   total_iters
 				evaluations:  evals
-				residual_l2:  beta
-				rel_residual: rel_outer
+				residual_l2:  last_res
+				rel_residual: last_rel
 			}
+		}
+		if s.cfg.tol.is_satisfied(beta, norm_b) {
+			true_res := csr_true_residual(a, x, b, s.cfg.nan_policy) or {
+				errors.destroy_error(err)
+				return SolveReport{
+					status:       .non_finite
+					iterations:   total_iters
+					evaluations:  evals
+					residual_l2:  last_res
+					rel_residual: last_rel
+				}
+			}
+			evals++
+			true_rel := if norm_b > 0.0 { true_res / norm_b } else { true_res }
+			last_res = true_res
+			last_rel = true_rel
+			if s.cfg.tol.is_satisfied(true_res, norm_b) {
+				for i := 0; i < n; i++ {
+					dst[i] = x[i]
+				}
+				return SolveReport{
+					status:       .converged
+					iterations:   total_iters
+					evaluations:  evals
+					residual_l2:  true_res
+					rel_residual: true_rel
+				}
+			}
+			strict_spmv := sparse.SpMvConfig{
+				fp_mode:      .strict
+				nan_policy:   s.cfg.nan_policy
+				alias_policy: .forbid_overlap
+				alpha:        1.0
+				beta:         0.0
+			}
+			a.mul_vec_into(x, mut w, strict_spmv) or {
+				errors.destroy_error(err)
+				return SolveReport{
+					status:       .non_finite
+					iterations:   total_iters
+					evaluations:  evals
+					residual_l2:  last_res
+					rel_residual: last_rel
+				}
+			}
+			evals++
+			for i := 0; i < n; i++ {
+				r[i] = b[i] - w[i]
+			}
+			beta = norm_l2_f64(r, s.cfg.nan_policy) or {
+				errors.destroy_error(err)
+				return SolveReport{
+					status:       .non_finite
+					iterations:   total_iters
+					evaluations:  evals
+					residual_l2:  last_res
+					rel_residual: last_rel
+				}
+			}
+			if !math.is_finite(beta) {
+				return SolveReport{
+					status:       .non_finite
+					iterations:   total_iters
+					evaluations:  evals
+					residual_l2:  last_res
+					rel_residual: last_rel
+				}
+			}
+			if beta == 0.0 {
+				return SolveReport{
+					status:       .breakdown
+					iterations:   total_iters
+					evaluations:  evals
+					residual_l2:  last_res
+					rel_residual: last_rel
+				}
+			}
+		} else {
+			rel_outer := if norm_b > 0.0 { beta / norm_b } else { beta }
+			last_res = beta
+			last_rel = rel_outer
 		}
 		if math.is_finite(1.0 / beta) {
 			inv_beta := 1.0 / beta
@@ -809,8 +1152,11 @@ fn solve_gmres_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_precon
 			for i := 0; i < n; i++ {
 				r[i] *= scale_up
 			}
-			beta_s := norm_l2_f64(r, s.cfg.nan_policy) or { 0.0 }
-			if beta_s <= 0.0 || !math.is_finite(1.0 / beta_s) {
+			beta_s := norm_l2_f64(r, s.cfg.nan_policy) or {
+				errors.destroy_error(err)
+				0.0
+			}
+			if beta_s <= 0.0 || !math.is_finite(beta_s) || !math.is_finite(1.0 / beta_s) {
 				return SolveReport{
 					status:       .breakdown
 					iterations:   total_iters
@@ -888,21 +1234,37 @@ fn solve_gmres_impl(s LinearSolver, ctx &bctx.Context, a &sparse.Csr, has_precon
 					rel_residual: last_rel
 				}
 			}
+			if !math.is_finite(h_next) {
+				return SolveReport{
+					status:       .non_finite
+					iterations:   total_iters
+					evaluations:  evals
+					residual_l2:  last_res
+					rel_residual: last_rel
+				}
+			}
 			h_mat[(j + 1) * m + j] = h_next
 			if h_next > 0.0 {
-				inv_hn := 1.0 / h_next
-				if !math.is_finite(inv_hn) {
-					return SolveReport{
-						status:       .breakdown
-						iterations:   total_iters
-						evaluations:  evals
-						residual_l2:  last_res
-						rel_residual: last_rel
-					}
-				}
 				jp1_off := (j + 1) * n
-				for l := 0; l < n; l++ {
-					v_basis[jp1_off + l] = w[l] * inv_hn
+				inv_hn := 1.0 / h_next
+				if math.is_finite(inv_hn) {
+					for l := 0; l < n; l++ {
+						v_basis[jp1_off + l] = w[l] * inv_hn
+					}
+				} else {
+					for l := 0; l < n; l++ {
+						vn := w[l] / h_next
+						if !math.is_finite(vn) {
+							return SolveReport{
+								status:       .breakdown
+								iterations:   total_iters
+								evaluations:  evals
+								residual_l2:  last_res
+								rel_residual: last_rel
+							}
+						}
+						v_basis[jp1_off + l] = vn
+					}
 				}
 			}
 			for i := 0; i < j; i++ {

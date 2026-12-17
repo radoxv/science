@@ -1156,3 +1156,133 @@ fn test_sell_matrix_padding_safety_alpha_beta_and_atomicity() {
 	}
 	assert dt_late[0] == 11.0 && dt_late[1] == 12.0
 }
+
+fn test_hardening_max_int_dim_overflow_no_ub() {
+	empty_i := []int{}
+	empty_f := []f64{}
+	defer {
+		unsafe {
+			empty_i.free()
+			empty_f.free()
+		}
+	}
+	if mut m := new_csr(max_int, 1, empty_i, empty_i, empty_f, .reject) {
+		m.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	if mut m := new_csc(1, max_int, empty_i, empty_i, empty_f, .reject) {
+		m.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	mut coo_r := new_coo(max_int, 1, empty_i, empty_i, empty_f, .reject) or { panic(err) }
+	defer {
+		coo_r.destroy()
+	}
+	if mut m := coo_r.to_csr(.sum, .keep, 0.0, .reject) {
+		m.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	mut coo_c := new_coo(1, max_int, empty_i, empty_i, empty_f, .reject) or { panic(err) }
+	defer {
+		coo_c.destroy()
+	}
+	if mut m := coo_c.to_csc(.sum, .keep, 0.0, .reject) {
+		m.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	mut sb_r := new_sparse_builder(strict_builder_config(max_int, 1, 1) or { panic(err) }) or {
+		panic(err)
+	}
+	defer {
+		sb_r.destroy()
+	}
+	if mut m := sb_r.build_csr() {
+		m.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	mut sb_c := new_sparse_builder(strict_builder_config(1, max_int, 1) or { panic(err) }) or {
+		panic(err)
+	}
+	defer {
+		sb_c.destroy()
+	}
+	if mut m := sb_c.build_csc() {
+		m.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// Minor-dimension max_int conversions and L1 norm workspace byte-cap checks.
+	rp_one := [0, 0]
+	cp_one := [0, 0]
+	rp_nz := [0, 1]
+	ci_nz := [0]
+	va_nz := [1.0]
+	defer {
+		unsafe {
+			rp_one.free()
+			cp_one.free()
+			rp_nz.free()
+			ci_nz.free()
+			va_nz.free()
+		}
+	}
+	mut csr_wide := new_csr(1, max_int, rp_one, empty_i, empty_f, .reject) or { panic(err) }
+	defer {
+		csr_wide.destroy()
+	}
+	if mut m := csr_wide.transpose() {
+		m.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	if mut m := csr_wide.to_csc() {
+		m.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	mut csc_tall := new_csc(max_int, 1, cp_one, empty_i, empty_f, .reject) or { panic(err) }
+	defer {
+		csc_tall.destroy()
+	}
+	if mut m := csc_tall.to_csr() {
+		m.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	mut csr_huge_cols := new_csr(1, int(u64(1) << 60), rp_nz, ci_nz, va_nz, .reject) or {
+		panic(err)
+	}
+	defer {
+		csr_huge_cols.destroy()
+	}
+	if _ := csr_huge_cols.norm(.l1, .reject) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+}

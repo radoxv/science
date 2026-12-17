@@ -1441,3 +1441,888 @@ fn test_direction_optimizing_bfs_switching_predecessor_budget_and_cancel() ! {
 	dh.close()
 	dctx.destroy()
 }
+
+fn test_hardening_max_int_nodes_overflow() ! {
+	// Building a graph with node_count == max_int must fail closed with err_overflow
+	// instead of wrapping n + 1 into a negative allocation size.
+	cfg_max := strict_directed_builder_config(max_int, 1)!
+	mut gb_max := new_graph_builder(cfg_max)!
+	defer {
+		gb_max.destroy()
+	}
+	if mut g := gb_max.build() {
+		g.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+}
+
+fn test_hardening_nan_edge_sort_keep_min_weight() ! {
+	// compare_edges must enforce a strict weak ordering even with NaN weights under .propagate,
+	// so keep_min_weight deterministically selects the minimum finite weight (1.0) regardless
+	// of insertion order.
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	cfg_nan := GraphBuilderConfig{
+		node_count:       2
+		max_edges:        8
+		directedness:     .directed
+		duplicate_policy: .keep_min_weight
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .propagate
+	}
+	mut gb1 := new_graph_builder(cfg_nan)!
+	defer {
+		gb1.destroy()
+	}
+	gb1.add_edge(0, 1, 5.0)!
+	gb1.add_edge(0, 1, math.nan())!
+	gb1.add_edge(0, 1, 1.0)!
+	mut g1 := gb1.build()!
+	defer {
+		g1.destroy()
+	}
+	mut p1 := g1.shortest_path(&bg, g1.node(0)!, g1.node(1)!, strict_dijkstra_config())!
+	defer {
+		p1.destroy()
+	}
+	assert p1.is_reachable() && p1.total_cost()! == 1.0
+
+	mut gb2 := new_graph_builder(cfg_nan)!
+	defer {
+		gb2.destroy()
+	}
+	gb2.add_edge(0, 1, math.nan())!
+	gb2.add_edge(0, 1, 5.0)!
+	gb2.add_edge(0, 1, 1.0)!
+	mut g2 := gb2.build()!
+	defer {
+		g2.destroy()
+	}
+	mut p2 := g2.shortest_path(&bg, g2.node(0)!, g2.node(1)!, strict_dijkstra_config())!
+	defer {
+		p2.destroy()
+	}
+	assert p2.is_reachable() && p2.total_cost()! == 1.0
+}
+
+fn test_hardening_workspace_byte_overflow_and_masked_neg_cycle() ! {
+	// H3: huge node_count with 1 edge must fail closed with err_overflow before allocating off_tmp.
+	cfg_huge := GraphBuilderConfig{
+		node_count:       int(u64(1) << 60)
+		max_edges:        1
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .allow
+		weight_policy:    .non_negative_only
+		nan_policy:       .reject
+	}
+	mut gb_huge := new_graph_builder(cfg_huge)!
+	defer {
+		gb_huge.destroy()
+	}
+	gb_huge.add_edge(0, 0, 1.0)!
+	if mut g := gb_huge.build() {
+		g.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// H6: Bellman-Ford must detect source-reachable negative cycles even when preceded by
+	// a huge positive edge (1e20) that rounds 1e20 - 1 back to 1e20 in binary64.
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	cfg_loop := GraphBuilderConfig{
+		node_count:       2
+		max_edges:        4
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .allow
+		weight_policy:    .allow_negative
+		nan_policy:       .reject
+	}
+	mut gb_loop := new_graph_builder(cfg_loop)!
+	defer {
+		gb_loop.destroy()
+	}
+	gb_loop.add_edge(0, 1, 1e20)!
+	gb_loop.add_edge(1, 1, -1.0)!
+	mut g_loop := gb_loop.build()!
+	defer {
+		g_loop.destroy()
+	}
+	if mut p := g_loop.shortest_path(&bg, g_loop.node(0)!, g_loop.node(1)!, strict_bellman_ford_config()) {
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_negative_cycle
+		errors.destroy_error(err)
+	}
+
+	cfg_cyc := GraphBuilderConfig{
+		node_count:       3
+		max_edges:        6
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .reject
+	}
+	mut gb_cyc := new_graph_builder(cfg_cyc)!
+	defer {
+		gb_cyc.destroy()
+	}
+	gb_cyc.add_edge(0, 1, 1e20)!
+	gb_cyc.add_edge(1, 2, 0.0)!
+	gb_cyc.add_edge(2, 1, -1.0)!
+	mut g_cyc := gb_cyc.build()!
+	defer {
+		g_cyc.destroy()
+	}
+	if mut p := g_cyc.shortest_path(&bg, g_cyc.node(0)!, g_cyc.node(2)!, strict_bellman_ford_config()) {
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_negative_cycle
+		errors.destroy_error(err)
+	}
+
+	// Adv B1 #1: negative incoming prefix (-1e20) must not mask negative cycle in SCC {1, 2}.
+	mut gb_neg_pref := new_graph_builder(cfg_cyc)!
+	defer {
+		gb_neg_pref.destroy()
+	}
+	gb_neg_pref.add_edge(0, 1, -1e20)!
+	gb_neg_pref.add_edge(1, 2, 0.0)!
+	gb_neg_pref.add_edge(2, 1, -1.0)!
+	mut g_neg_pref := gb_neg_pref.build()!
+	defer {
+		g_neg_pref.destroy()
+	}
+	if mut p := g_neg_pref.shortest_path(&bg, g_neg_pref.node(0)!, g_neg_pref.node(2)!,
+		strict_bellman_ford_config())
+	{
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_negative_cycle
+		errors.destroy_error(err)
+	}
+
+	// Adv B1 #2: huge incoming prefix (1e300) must not down-shift tiny negative cycle (-1e-200) in SCC {1, 2}.
+	mut gb_huge_pref := new_graph_builder(cfg_cyc)!
+	defer {
+		gb_huge_pref.destroy()
+	}
+	gb_huge_pref.add_edge(0, 1, 1e300)!
+	gb_huge_pref.add_edge(1, 2, 0.0)!
+	gb_huge_pref.add_edge(2, 1, -1e-200)!
+	mut g_huge_pref := gb_huge_pref.build()!
+	defer {
+		g_huge_pref.destroy()
+	}
+	if mut p := g_huge_pref.shortest_path(&bg, g_huge_pref.node(0)!, g_huge_pref.node(2)!,
+		strict_bellman_ford_config())
+	{
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_negative_cycle
+		errors.destroy_error(err)
+	}
+
+	// Adv B1 #3 (intra-SCC 106-bit cancellation): 1->2 (-1e20), 2->3 (+1e20), 3->1 (-1.0) -> err_negative_cycle.
+	cfg_4 := GraphBuilderConfig{
+		node_count:       4
+		max_edges:        8
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .reject
+	}
+	mut gb_dd := new_graph_builder(cfg_4)!
+	defer {
+		gb_dd.destroy()
+	}
+	gb_dd.add_edge(0, 1, 0.0)!
+	gb_dd.add_edge(1, 2, -1e20)!
+	gb_dd.add_edge(2, 3, 1e20)!
+	gb_dd.add_edge(3, 1, -1.0)!
+	mut g_dd := gb_dd.build()!
+	defer {
+		g_dd.destroy()
+	}
+	if mut p := g_dd.shortest_path(&bg, g_dd.node(0)!, g_dd.node(3)!, strict_bellman_ford_config()) {
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_negative_cycle
+		errors.destroy_error(err)
+	}
+
+	// Exact Shewchuk SCC check: positive cycle (1e300 + (-1e-200) > 0) is exact and NOT a negative cycle or overflow.
+	mut gb_pos_dyn := new_graph_builder(cfg_cyc)!
+	defer {
+		gb_pos_dyn.destroy()
+	}
+	gb_pos_dyn.add_edge(0, 1, 0.0)!
+	gb_pos_dyn.add_edge(1, 2, 1e300)!
+	gb_pos_dyn.add_edge(2, 1, -1e-200)!
+	mut g_pos_dyn := gb_pos_dyn.build()!
+	defer {
+		g_pos_dyn.destroy()
+	}
+	mut p_pos_dyn := g_pos_dyn.shortest_path(&bg, g_pos_dyn.node(0)!, g_pos_dyn.node(2)!,
+		strict_bellman_ford_config())!
+	defer {
+		p_pos_dyn.destroy()
+	}
+	assert p_pos_dyn.is_reachable() && p_pos_dyn.total_cost()! == 1e300
+
+	// Adv R3 B1: 3-scale intra-SCC negative cycle (-2^120, -2^60, 0, +2^121, -1) detected via Shewchuk expansion.
+	mut gb_3scale := new_graph_builder(cfg_4)!
+	defer {
+		gb_3scale.destroy()
+	}
+	gb_3scale.add_edge(0, 1, -math.ldexp(1.0, 120))!
+	gb_3scale.add_edge(1, 2, -math.ldexp(1.0, 60))!
+	gb_3scale.add_edge(2, 3, 0.0)!
+	gb_3scale.add_edge(3, 0, math.ldexp(1.0, 121))!
+	gb_3scale.add_edge(3, 2, -1.0)!
+	mut g_3scale := gb_3scale.build()!
+	defer {
+		g_3scale.destroy()
+	}
+	if mut p := g_3scale.shortest_path(&bg, g_3scale.node(0)!, g_3scale.node(3)!, strict_bellman_ford_config()) {
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_negative_cycle
+		errors.destroy_error(err)
+	}
+
+	// Adv R3 H2: exact zero-weight cycle (2->1: 1, 1->0: +2^60, 0->1: -2^60) must NOT falsely report err_negative_cycle.
+	mut gb_zcyc := new_graph_builder(cfg_cyc)!
+	defer {
+		gb_zcyc.destroy()
+	}
+	gb_zcyc.add_edge(2, 1, 1.0)!
+	gb_zcyc.add_edge(1, 0, math.ldexp(1.0, 60))!
+	gb_zcyc.add_edge(0, 1, -math.ldexp(1.0, 60))!
+	mut g_zcyc := gb_zcyc.build()!
+	defer {
+		g_zcyc.destroy()
+	}
+	mut p_zcyc := g_zcyc.shortest_path(&bg, g_zcyc.node(2)!, g_zcyc.node(1)!, strict_bellman_ford_config())!
+	defer {
+		p_zcyc.destroy()
+	}
+	assert p_zcyc.is_reachable() && p_zcyc.total_cost()! == 1.0
+
+	// Rev R3 L2: zero-weight cycle with large cancellation (0->2:5, 2->5:4, 5->3:-1e20, 3->1:0, 1->5:1e20)
+	// must reconstruct exact acyclic path [0, 2, 5] with cost 9.0 (NOT err_unreachable).
+	cfg_6 := GraphBuilderConfig{
+		node_count:       6
+		max_edges:        10
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .reject
+	}
+	mut gb_rev_l2 := new_graph_builder(cfg_6)!
+	defer {
+		gb_rev_l2.destroy()
+	}
+	gb_rev_l2.add_edge(0, 2, 5.0)!
+	gb_rev_l2.add_edge(2, 5, 4.0)!
+	gb_rev_l2.add_edge(5, 3, -1e20)!
+	gb_rev_l2.add_edge(3, 1, 0.0)!
+	gb_rev_l2.add_edge(1, 5, 1e20)!
+	mut g_rev_l2 := gb_rev_l2.build()!
+	defer {
+		g_rev_l2.destroy()
+	}
+	mut p_rev_l2 := g_rev_l2.shortest_path(&bg, g_rev_l2.node(0)!, g_rev_l2.node(5)!,
+		strict_bellman_ford_config())!
+	defer {
+		p_rev_l2.destroy()
+	}
+	assert p_rev_l2.is_reachable() && p_rev_l2.total_cost()! == 9.0 && p_rev_l2.len() == 3
+
+	// Adv R4 H1: zero-cost cycle corrupting dist[s] (0->1:1, 1->2:2^60, 2->3:-2^60, 3->0:-1)
+	// must reconstruct consistent path [0, 1] with exact cost 1.0 (NOT 0.0).
+	mut gb_h1 := new_graph_builder(cfg_4)!
+	defer {
+		gb_h1.destroy()
+	}
+	gb_h1.add_edge(0, 1, 1.0)!
+	gb_h1.add_edge(1, 2, math.ldexp(1.0, 60))!
+	gb_h1.add_edge(2, 3, -math.ldexp(1.0, 60))!
+	gb_h1.add_edge(3, 0, -1.0)!
+	mut g_h1 := gb_h1.build()!
+	defer {
+		g_h1.destroy()
+	}
+	mut p_h1 := g_h1.shortest_path(&bg, g_h1.node(0)!, g_h1.node(1)!, strict_bellman_ford_config())!
+	defer {
+		p_h1.destroy()
+	}
+	assert p_h1.is_reachable() && p_h1.total_cost()! == 1.0 && p_h1.len() == 2
+
+	// Adv R4 H2: zero-cost cycle with +/-2^1023 weights (0->1:+A, 1->2:-A, 2->3:-A, 3->0:+A)
+	// must NOT overflow exact SCC expansion and must return path [0, 1, 2, 3] with cost -A.
+	a_max := math.ldexp(1.0, 1023)
+	mut gb_h2 := new_graph_builder(cfg_4)!
+	defer {
+		gb_h2.destroy()
+	}
+	gb_h2.add_edge(0, 1, a_max)!
+	gb_h2.add_edge(1, 2, -a_max)!
+	gb_h2.add_edge(2, 3, -a_max)!
+	gb_h2.add_edge(3, 0, a_max)!
+	mut g_h2 := gb_h2.build()!
+	defer {
+		g_h2.destroy()
+	}
+	mut p_h2 := g_h2.shortest_path(&bg, g_h2.node(0)!, g_h2.node(3)!, strict_bellman_ford_config())!
+	defer {
+		p_h2.destroy()
+	}
+	assert p_h2.is_reachable() && p_h2.total_cost()! == -a_max && p_h2.len() == 4
+
+	// Adv R5 H1: Bellman-Ford optimality under cancellation (0->1:-1, 0->3:-0.5, 1->2:+2^60, 2->3:-2^60, 3->1:0)
+	// must select optimal path [0, 1, 2, 3] with cost -1.0 (NOT suboptimal [0, 3] with cost -0.5).
+	mut gb_opt := new_graph_builder(cfg_4)!
+	defer {
+		gb_opt.destroy()
+	}
+	gb_opt.add_edge(0, 1, -1.0)!
+	gb_opt.add_edge(0, 3, -0.5)!
+	gb_opt.add_edge(1, 2, math.ldexp(1.0, 60))!
+	gb_opt.add_edge(2, 3, -math.ldexp(1.0, 60))!
+	gb_opt.add_edge(3, 1, 0.0)!
+	mut g_opt := gb_opt.build()!
+	defer {
+		g_opt.destroy()
+	}
+	mut p_opt := g_opt.shortest_path(&bg, g_opt.node(0)!, g_opt.node(3)!, strict_bellman_ford_config())!
+	defer {
+		p_opt.destroy()
+	}
+	assert p_opt.is_reachable() && p_opt.total_cost()! == -1.0 && p_opt.len() == 4
+
+	// Adv R5 H2: primary-pass A + A overflow on non-optimal edge (0->1:+A, 0->2:0, 1->2:+A, 2->1:-A)
+	// routes into exact two-tier Bellman-Ford and returns [0, 2, 1] with cost -A (NOT err_overflow).
+	mut gb_ovf_ok := new_graph_builder(cfg_cyc)!
+	defer {
+		gb_ovf_ok.destroy()
+	}
+	gb_ovf_ok.add_edge(0, 1, a_max)!
+	gb_ovf_ok.add_edge(0, 2, 0.0)!
+	gb_ovf_ok.add_edge(1, 2, a_max)!
+	gb_ovf_ok.add_edge(2, 1, -a_max)!
+	mut g_ovf_ok := gb_ovf_ok.build()!
+	defer {
+		g_ovf_ok.destroy()
+	}
+	mut p_ovf_ok := g_ovf_ok.shortest_path(&bg, g_ovf_ok.node(0)!, g_ovf_ok.node(1)!,
+		strict_bellman_ford_config())!
+	defer {
+		p_ovf_ok.destroy()
+	}
+	assert p_ovf_ok.is_reachable() && p_ovf_ok.total_cost()! == -a_max && p_ovf_ok.len() == 3
+
+	// Rev R5 M1: ordinary fractional negative-weight chain (0.1, 0.2, -0.3) does NOT trigger
+	// spurious exact rerun and passes with exact primary relaxation budget 6.
+	mut gb_frac := new_graph_builder(cfg_4)!
+	defer {
+		gb_frac.destroy()
+	}
+	gb_frac.add_edge(0, 1, 0.1)!
+	gb_frac.add_edge(1, 2, 0.2)!
+	gb_frac.add_edge(2, 3, -0.3)!
+	mut g_frac := gb_frac.build()!
+	defer {
+		g_frac.destroy()
+	}
+	bf_frac_6 := ShortestPathConfig{
+		algorithm:       .bellman_ford
+		max_relaxations: resources.finite_limit(6)
+	}
+	mut p_frac := g_frac.shortest_path(&bg, g_frac.node(0)!, g_frac.node(3)!, bf_frac_6)!
+	defer {
+		p_frac.destroy()
+	}
+	assert p_frac.is_reachable() && p_frac.relaxed_edges() == 6 && math.abs(p_frac.total_cost()!) < 1e-15
+
+	// Adv R6 H1: shifted competing path (-4097 vs -4096.5 via +2^60/-2^60) detected by sound
+	// running error-bound interval check -> optimal [0, 1, 2, 3] with cost -4097.0.
+	mut gb_h1_r6 := new_graph_builder(cfg_4)!
+	defer {
+		gb_h1_r6.destroy()
+	}
+	gb_h1_r6.add_edge(0, 1, -4097.0)!
+	gb_h1_r6.add_edge(0, 3, -4096.5)!
+	gb_h1_r6.add_edge(1, 2, math.ldexp(1.0, 60))!
+	gb_h1_r6.add_edge(2, 3, -math.ldexp(1.0, 60))!
+	gb_h1_r6.add_edge(3, 1, 0.0)!
+	mut g_h1_r6 := gb_h1_r6.build()!
+	defer {
+		g_h1_r6.destroy()
+	}
+	mut p_h1_r6 := g_h1_r6.shortest_path(&bg, g_h1_r6.node(0)!, g_h1_r6.node(3)!,
+		strict_bellman_ford_config())!
+	defer {
+		p_h1_r6.destroy()
+	}
+	assert p_h1_r6.is_reachable() && p_h1_r6.total_cost()! == -4097.0 && p_h1_r6.len() == 4
+
+	// Adv R6 H2: split-boundary cross-tier reduction (0->1:+2^500, 1->0:+1, 1->2:-(2^500-2^447), 2->3:-2^445)
+	// returns exact 3 * 2^445 (both via primary pass and directly via exp2_to_f64).
+	big_t := math.ldexp(1.0, 500)
+	mut gb_h2_r6 := new_graph_builder(cfg_4)!
+	defer {
+		gb_h2_r6.destroy()
+	}
+	gb_h2_r6.add_edge(0, 1, big_t)!
+	gb_h2_r6.add_edge(1, 0, 1.0)!
+	gb_h2_r6.add_edge(1, 2, -(big_t - math.ldexp(1.0, 447)))!
+	gb_h2_r6.add_edge(2, 3, -math.ldexp(1.0, 445))!
+	mut g_h2_r6 := gb_h2_r6.build()!
+	defer {
+		g_h2_r6.destroy()
+	}
+	mut p_h2_r6 := g_h2_r6.shortest_path(&bg, g_h2_r6.node(0)!, g_h2_r6.node(3)!,
+		strict_bellman_ford_config())!
+	defer {
+		p_h2_r6.destroy()
+	}
+	exp_3 := 3.0 * math.ldexp(1.0, 445)
+	assert p_h2_r6.is_reachable() && p_h2_r6.total_cost()! == exp_3
+	// Adv R7 M2: genuinely force bellman_ford_exact_fallback so exp2_to_f64 boundary fold
+	// is directly exercised (float64 picks [0, 1, 2] of len 3 because -2^445 + 2^500 rounds
+	// to 2^500; exact fallback finds [0, 4, 1, 2] of len 4 with exact cost 3 * 2^445).
+	cfg_5_neg := GraphBuilderConfig{
+		node_count:       5
+		max_edges:        10
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .reject
+	}
+	mut gb_h2_fb := new_graph_builder(cfg_5_neg)!
+	defer {
+		gb_h2_fb.destroy()
+	}
+	gb_h2_fb.add_edge(0, 1, big_t)!
+	gb_h2_fb.add_edge(0, 4, -math.ldexp(1.0, 445))!
+	gb_h2_fb.add_edge(4, 1, big_t)!
+	gb_h2_fb.add_edge(1, 2, -(big_t - math.ldexp(1.0, 447)))!
+	mut g_h2_fb := gb_h2_fb.build()!
+	defer {
+		g_h2_fb.destroy()
+	}
+	mut p_h2_fb := g_h2_fb.shortest_path(&bg, g_h2_fb.node(0)!, g_h2_fb.node(2)!,
+		strict_bellman_ford_config())!
+	defer {
+		p_h2_fb.destroy()
+	}
+	assert p_h2_fb.is_reachable() && p_h2_fb.len() == 4 && p_h2_fb.total_cost()! == exp_3
+
+	// Adv R7 H1: stale predecessor error bound when dist[1] improves from 0 to -1 after dist[2]=2^60
+	// (-1 + 2^60 rounds to 2^60): fresh tree error bound detects overlap and finds [0, 3, 1, 2, 4] cost -1.
+	mut gb_r7_h1 := new_graph_builder(cfg_5_neg)!
+	defer {
+		gb_r7_h1.destroy()
+	}
+	a60 := math.ldexp(1.0, 60)
+	gb_r7_h1.add_edge(0, 1, 0.0)!
+	gb_r7_h1.add_edge(0, 3, 0.0)!
+	gb_r7_h1.add_edge(0, 4, -0.5)!
+	gb_r7_h1.add_edge(1, 2, a60)!
+	gb_r7_h1.add_edge(2, 4, -a60)!
+	gb_r7_h1.add_edge(3, 1, -1.0)!
+	mut g_r7_h1 := gb_r7_h1.build()!
+	defer {
+		g_r7_h1.destroy()
+	}
+	mut p_r7_h1 := g_r7_h1.shortest_path(&bg, g_r7_h1.node(0)!, g_r7_h1.node(4)!,
+		strict_bellman_ford_config())!
+	defer {
+		p_r7_h1.destroy()
+	}
+	assert p_r7_h1.is_reachable() && p_r7_h1.len() == 5 && p_r7_h1.total_cost()! == -1.0
+
+	// Adv R7 H2 & Rev R7 L1: unique path with large cancellation returns exact total cost
+	// without charging additional relaxations (0->1:+1, 1->2:+2^60, 2->3:-2^60 -> cost 1.0).
+	mut gb_r7_h2 := new_graph_builder(cfg_4)!
+	defer {
+		gb_r7_h2.destroy()
+	}
+	gb_r7_h2.add_edge(0, 1, 1.0)!
+	gb_r7_h2.add_edge(1, 2, a60)!
+	gb_r7_h2.add_edge(2, 3, -a60)!
+	mut g_r7_h2 := gb_r7_h2.build()!
+	defer {
+		g_r7_h2.destroy()
+	}
+	mut p_r7_h2 := g_r7_h2.shortest_path(&bg, g_r7_h2.node(0)!, g_r7_h2.node(3)!,
+		strict_bellman_ford_config())!
+	defer {
+		p_r7_h2.destroy()
+	}
+	assert p_r7_h2.is_reachable() && p_r7_h2.total_cost()! == 1.0 && p_r7_h2.relaxed_edges() == 6
+
+	// Adv R7 H3: nonnegative graph where repeated +128 rounds away at 2^60 (exact 2^60+384 vs
+	// direct edge 2^60+256) must NOT skip optimality check; selects optimal [0, 4] cost 2^60+256.
+	cfg_5_nonneg := GraphBuilderConfig{
+		node_count:       5
+		max_edges:        10
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .non_negative_only
+		nan_policy:       .reject
+	}
+	mut gb_r7_h3 := new_graph_builder(cfg_5_nonneg)!
+	defer {
+		gb_r7_h3.destroy()
+	}
+	gb_r7_h3.add_edge(0, 1, a60)!
+	gb_r7_h3.add_edge(1, 2, 128.0)!
+	gb_r7_h3.add_edge(2, 3, 128.0)!
+	gb_r7_h3.add_edge(3, 4, 128.0)!
+	gb_r7_h3.add_edge(0, 4, a60 + 256.0)!
+	mut g_r7_h3 := gb_r7_h3.build()!
+	defer {
+		g_r7_h3.destroy()
+	}
+	mut p_r7_h3 := g_r7_h3.shortest_path(&bg, g_r7_h3.node(0)!, g_r7_h3.node(4)!,
+		strict_bellman_ford_config())!
+	defer {
+		p_r7_h3.destroy()
+	}
+	assert p_r7_h3.is_reachable() && p_r7_h3.len() == 2 && p_r7_h3.total_cost()! == a60 + 256.0
+
+	// Rev R7 M1: fractional diamond tie (0.1 + 0.2 vs 0.2 + 0.1) resolves locally with zero
+	// extra relaxations and passes max_relaxations = 10 cleanly.
+	mut gb_diam := new_graph_builder(cfg_5_neg)!
+	defer {
+		gb_diam.destroy()
+	}
+	gb_diam.add_edge(0, 1, 0.1)!
+	gb_diam.add_edge(1, 3, 0.2)!
+	gb_diam.add_edge(0, 2, 0.2)!
+	gb_diam.add_edge(2, 3, 0.1)!
+	gb_diam.add_edge(3, 4, -0.05)!
+	mut g_diam := gb_diam.build()!
+	defer {
+		g_diam.destroy()
+	}
+	bf_10 := ShortestPathConfig{
+		algorithm:       .bellman_ford
+		max_relaxations: resources.finite_limit(10)
+	}
+	mut p_diam := g_diam.shortest_path(&bg, g_diam.node(0)!, g_diam.node(4)!, bf_10)!
+	defer {
+		p_diam.destroy()
+	}
+	assert p_diam.is_reachable() && p_diam.relaxed_edges() == 10
+		&& math.abs(p_diam.total_cost()! - 0.25) < 1e-15
+
+	// Adv R8 H3: primary overflow before seeing reachable NaN edge must still reject fail-closed.
+	cfg_nan_prop := GraphBuilderConfig{
+		node_count:       3
+		max_edges:        6
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .propagate
+	}
+	mut gb_nan := new_graph_builder(cfg_nan_prop)!
+	defer {
+		gb_nan.destroy()
+	}
+	a1023 := math.ldexp(1.0, 1023)
+	gb_nan.add_edge(0, 1, a1023)!
+	gb_nan.add_edge(0, 2, 0.0)!
+	gb_nan.add_edge(1, 2, a1023)!
+	gb_nan.add_edge(2, 0, math.nan())!
+	mut g_nan := gb_nan.build()!
+	defer {
+		g_nan.destroy()
+	}
+	if mut p := g_nan.shortest_path(&bg, g_nan.node(0)!, g_nan.node(2)!,
+		strict_bellman_ford_config()) {
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// Adv R8 M2: Boldo-Melquiond correctly rounded expansion reduction avoids double rounding
+	// on unique chain 1 + 2^-53 + 2^-107 -> 0x1.0000000000001p+0.
+	mut gb_dr := new_graph_builder(cfg_4)!
+	defer {
+		gb_dr.destroy()
+	}
+	gb_dr.add_edge(0, 1, 1.0)!
+	gb_dr.add_edge(1, 2, math.ldexp(1.0, -53))!
+	gb_dr.add_edge(2, 3, math.ldexp(1.0, -107))!
+	mut g_dr := gb_dr.build()!
+	defer {
+		g_dr.destroy()
+	}
+	mut p_dr := g_dr.shortest_path(&bg, g_dr.node(0)!, g_dr.node(3)!, strict_bellman_ford_config())!
+	defer {
+		p_dr.destroy()
+	}
+	assert p_dr.is_reachable()
+		&& math.f64_bits(p_dr.total_cost()!) == u64(0x3ff0000000000001)
+
+	// Adv R8 M3: single large exact edge (0->1: 2^1023) with max_relaxations = 1 routes to local
+	// exact certification without charging a second relaxation pass.
+	cfg_2_big := GraphBuilderConfig{
+		node_count:       2
+		max_edges:        2
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .reject
+	}
+	mut gb_big1 := new_graph_builder(cfg_2_big)!
+	defer {
+		gb_big1.destroy()
+	}
+	gb_big1.add_edge(0, 1, a1023)!
+	mut g_big1 := gb_big1.build()!
+	defer {
+		g_big1.destroy()
+	}
+	bf_1_big := ShortestPathConfig{
+		algorithm:       .bellman_ford
+		max_relaxations: resources.finite_limit(1)
+	}
+	mut p_big1 := g_big1.shortest_path(&bg, g_big1.node(0)!, g_big1.node(1)!, bf_1_big)!
+	defer {
+		p_big1.destroy()
+	}
+	assert p_big1.is_reachable() && p_big1.relaxed_edges() == 1 && p_big1.total_cost()! == a1023
+
+	// Adv R9 M1: cross-tier rounding where hi_rem (3.5*2^500) + lo (0.75*2^500) crosses the
+	// half-ULP midpoint of 2^555 (4*2^500) -> bit-exact 0x1.0000000000001p+555.
+	mut gb_r9_m1 := new_graph_builder(cfg_4)!
+	defer {
+		gb_r9_m1.destroy()
+	}
+	gb_r9_m1.add_edge(0, 1, math.ldexp(1.0, 555))!
+	gb_r9_m1.add_edge(1, 2, 7.0 * math.ldexp(1.0, 499))!
+	gb_r9_m1.add_edge(2, 3, 3.0 * math.ldexp(1.0, 498))!
+	mut g_r9_m1 := gb_r9_m1.build()!
+	defer {
+		g_r9_m1.destroy()
+	}
+	mut p_r9_m1 := g_r9_m1.shortest_path(&bg, g_r9_m1.node(0)!, g_r9_m1.node(3)!,
+		strict_bellman_ford_config())!
+	defer {
+		p_r9_m1.destroy()
+	}
+	want_m1 := math.nextafter(math.ldexp(1.0, 555), math.inf(1))
+	assert p_r9_m1.is_reachable() && p_r9_m1.total_cost()! == want_m1
+
+	// Adv R6 M2: exact single subnormal negative edge (0->1: -2^-1074) with max_relaxations = 1
+	// does NOT trigger spurious fallback (0 rounding error -> exactly 1 relaxation).
+	cfg_2 := GraphBuilderConfig{
+		node_count:       2
+		max_edges:        2
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .reject
+	}
+	mut gb_sub1 := new_graph_builder(cfg_2)!
+	defer {
+		gb_sub1.destroy()
+	}
+	delta_w := -math.f64_from_bits(u64(1))
+	gb_sub1.add_edge(0, 1, delta_w)!
+	mut g_sub1 := gb_sub1.build()!
+	defer {
+		g_sub1.destroy()
+	}
+	bf_1 := ShortestPathConfig{
+		algorithm:       .bellman_ford
+		max_relaxations: resources.finite_limit(1)
+	}
+	mut p_sub1 := g_sub1.shortest_path(&bg, g_sub1.node(0)!, g_sub1.node(1)!, bf_1)!
+	defer {
+		p_sub1.destroy()
+	}
+	assert p_sub1.is_reachable() && p_sub1.relaxed_edges() == 1 && p_sub1.total_cost()! == delta_w
+
+	// Adv H3 & H1: 100-node negative-edge DAG with 1e20/-1 absorption requires exact fallback
+	// to find the true optimal 100-node path (0->99->...->1), and strictly honors max_relaxations.
+	cfg_dag100 := GraphBuilderConfig{
+		node_count:       100
+		max_edges:        200
+		directedness:     .directed
+		duplicate_policy: .reject
+		self_loop_policy: .reject
+		weight_policy:    .allow_negative
+		nan_policy:       .reject
+	}
+	mut gb_dag := new_graph_builder(cfg_dag100)!
+	defer {
+		gb_dag.destroy()
+	}
+	for i := 1; i < 100; i++ {
+		gb_dag.add_edge(0, i, 1e20)!
+	}
+	for i := 2; i < 100; i++ {
+		gb_dag.add_edge(i, i - 1, -1.0)!
+	}
+	mut g_dag := gb_dag.build()!
+	defer {
+		g_dag.destroy()
+	}
+	bf_short := ShortestPathConfig{
+		algorithm:       .bellman_ford
+		max_relaxations: resources.finite_limit(394)
+	}
+	if mut p := g_dag.shortest_path(&bg, g_dag.node(0)!, g_dag.node(1)!, bf_short) {
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	mut p_dag_opt := g_dag.shortest_path(&bg, g_dag.node(0)!, g_dag.node(1)!, strict_bellman_ford_config())!
+	defer {
+		p_dag_opt.destroy()
+	}
+	assert p_dag_opt.is_reachable() && p_dag_opt.len() == 100
+
+	// Well-conditioned 100-node negative-edge DAG (0->i: 1000.0, i->i-1: -1.0) does 0 extra
+	// relaxations beyond the primary pass (passes at exact primary budget, fails at budget - 1).
+	mut gb_dag_ok := new_graph_builder(cfg_dag100)!
+	defer {
+		gb_dag_ok.destroy()
+	}
+	for i := 1; i < 100; i++ {
+		gb_dag_ok.add_edge(0, i, 1000.0)!
+	}
+	for i := 2; i < 100; i++ {
+		gb_dag_ok.add_edge(i, i - 1, -1.0)!
+	}
+	mut g_dag_ok := gb_dag_ok.build()!
+	defer {
+		g_dag_ok.destroy()
+	}
+	mut p_dag_unlim := g_dag_ok.shortest_path(&bg, g_dag_ok.node(0)!, g_dag_ok.node(1)!,
+		strict_bellman_ford_config())!
+	dag_exact_rel := p_dag_unlim.relaxed_edges()
+	assert p_dag_unlim.is_reachable() && p_dag_unlim.total_cost()! == 902.0
+		&& p_dag_unlim.len() == 100
+	p_dag_unlim.destroy()
+	bf_dag_exact := ShortestPathConfig{
+		algorithm:       .bellman_ford
+		max_relaxations: resources.finite_limit(dag_exact_rel)
+	}
+	mut p_dag_ex := g_dag_ok.shortest_path(&bg, g_dag_ok.node(0)!, g_dag_ok.node(1)!,
+		bf_dag_exact)!
+	defer {
+		p_dag_ex.destroy()
+	}
+	assert p_dag_ex.is_reachable() && p_dag_ex.relaxed_edges() == dag_exact_rel
+	bf_dag_minus1 := ShortestPathConfig{
+		algorithm:       .bellman_ford
+		max_relaxations: resources.finite_limit(dag_exact_rel - 1)
+	}
+	if mut p := g_dag_ok.shortest_path(&bg, g_dag_ok.node(0)!, g_dag_ok.node(1)!, bf_dag_minus1) {
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// Non-DAG SCC with clean positive cycle (0->1: 0, 1->2: 2, 2->1: -1): exact Johnson
+	// potential proves optimality and zero negative cycles in 6 relaxations (no extra SCC pass).
+	mut gb_scc_clean := new_graph_builder(cfg_cyc)!
+	defer {
+		gb_scc_clean.destroy()
+	}
+	gb_scc_clean.add_edge(0, 1, 0.0)!
+	gb_scc_clean.add_edge(1, 2, 2.0)!
+	gb_scc_clean.add_edge(2, 1, -1.0)!
+	mut g_scc_clean := gb_scc_clean.build()!
+	defer {
+		g_scc_clean.destroy()
+	}
+	mut p_scc_clean := g_scc_clean.shortest_path(&bg, g_scc_clean.node(0)!, g_scc_clean.node(2)!,
+		strict_bellman_ford_config())!
+	defer {
+		p_scc_clean.destroy()
+	}
+	assert p_scc_clean.is_reachable() && p_scc_clean.relaxed_edges() == 6
+		&& p_scc_clean.total_cost()! == 2.0
+
+	// Overflow-routing non-DAG SCC (0->1: 1e308, 1->2: 1e308, 2->3: -1e308, 3->1: +1.0):
+	// triggers primary_overflow -> auxiliary SCC negative-cycle check + exact fallback share
+	// the relaxation budget and enforce max_relaxations tightly.
+	mut gb_scc_bud := new_graph_builder(cfg_4)!
+	defer {
+		gb_scc_bud.destroy()
+	}
+	gb_scc_bud.add_edge(0, 1, 1e308)!
+	gb_scc_bud.add_edge(1, 2, 1e308)!
+	gb_scc_bud.add_edge(2, 3, -1e308)!
+	gb_scc_bud.add_edge(3, 1, 1.0)!
+	mut g_scc_bud := gb_scc_bud.build()!
+	defer {
+		g_scc_bud.destroy()
+	}
+	mut p_scc_unlim := g_scc_bud.shortest_path(&bg, g_scc_bud.node(0)!, g_scc_bud.node(3)!,
+		strict_bellman_ford_config())!
+	total_rel := p_scc_unlim.relaxed_edges()
+	p_scc_unlim.destroy()
+	assert total_rel > 8
+	bf_scc_exact := ShortestPathConfig{
+		algorithm:       .bellman_ford
+		max_relaxations: resources.finite_limit(total_rel)
+	}
+	mut p_scc_ok := g_scc_bud.shortest_path(&bg, g_scc_bud.node(0)!, g_scc_bud.node(3)!,
+		bf_scc_exact)!
+	defer {
+		p_scc_ok.destroy()
+	}
+	assert p_scc_ok.is_reachable() && p_scc_ok.relaxed_edges() == total_rel
+		&& p_scc_ok.total_cost()! == 1e308
+	bf_scc_short := ShortestPathConfig{
+		algorithm:       .bellman_ford
+		max_relaxations: resources.finite_limit(total_rel - 1)
+	}
+	if mut p := g_scc_bud.shortest_path(&bg, g_scc_bud.node(0)!, g_scc_bud.node(3)!, bf_scc_short) {
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+}

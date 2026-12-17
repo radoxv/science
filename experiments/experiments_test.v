@@ -1015,3 +1015,419 @@ fn test_duplicate_experiment_meters_leaves_snapshot_unchanged() ! {
 	}
 	assert snap_after.metrics.len == snap_before.metrics.len
 }
+
+fn trial_nan_second_cb(ctx &bctx.Context, input &TrialInput, mut out TrialOutput, user_data voidptr) ! {
+	_ = ctx
+	_ = user_data
+	if input.replicate_index == 0 {
+		out.record_metric('x', 1.0)!
+	} else {
+		out.record_metric('x', math.nan())!
+	}
+}
+
+fn trial_nan_first_cb(ctx &bctx.Context, input &TrialInput, mut out TrialOutput, user_data voidptr) ! {
+	_ = ctx
+	_ = user_data
+	if input.replicate_index == 0 {
+		out.record_metric('x', math.nan())!
+	} else {
+		out.record_metric('x', 1.0)!
+	}
+}
+
+struct CancelAfterTwoState {
+mut:
+	handle &bctx.Cancel = unsafe { nil }
+}
+
+fn trial_overflow_var_then_cancel_cb(ctx &bctx.Context, input &TrialInput, mut out TrialOutput, user_data voidptr) ! {
+	_ = ctx
+	mut st := unsafe { &CancelAfterTwoState(user_data) }
+	if input.replicate_index == 0 {
+		out.record_metric('big', 1e200)!
+	} else if input.replicate_index == 1 {
+		out.record_metric('big', -1e200)!
+	} else {
+		st.handle.cancel()
+		ctx.check()!
+	}
+}
+
+fn trial_cancel_on_second_cb(ctx &bctx.Context, input &TrialInput, mut out TrialOutput, user_data voidptr) ! {
+	_ = ctx
+	mut st := unsafe { &CancelAfterTwoState(user_data) }
+	if input.replicate_index == 0 {
+		out.record_metric('a', 1.0)!
+	} else {
+		out.record_metric('b', 2.0)!
+		st.handle.cancel()
+	}
+}
+
+fn trial_cancel_on_artifact_limit_cb(ctx &bctx.Context, input &TrialInput, mut out TrialOutput, user_data voidptr) ! {
+	_ = ctx
+	mut st := unsafe { &CancelAfterTwoState(user_data) }
+	payload := [u8(1), 2, 3]
+	defer {
+		unsafe { payload.free() }
+	}
+	out.record_artifact_bytes('art.bin', 'test', 'application/octet-stream', payload)!
+	if input.replicate_index == 1 {
+		st.handle.cancel()
+	}
+}
+
+fn test_hardening_propagate_nan_min_max_order_invariant() ! {
+	clk := observe.system_clock_ref(.system_utc)!
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	s := new_seed(random.seed_from_u64(42), .pcg32_v1)!
+	in_bytes := 'in'.bytes()
+	defer {
+		unsafe { in_bytes.free() }
+	}
+	in_dig := inspect.sha256_bytes(in_bytes)
+	mut spec_prop := new_experiment_spec(ExperimentConfig{
+		name:                     'nan-min-max'
+		protocol:                 'v1'
+		version:                  '0.1.0'
+		env_label:                'ci'
+		toolchain:                make_test_pin()
+		input_digest:             in_dig
+		seed:                     s
+		replicates:               2
+		replicate_failure_policy: .stop_on_first_failure
+		max_metrics:              4
+		max_artifacts:            4
+		nan_policy:               .propagate
+		clock:                    clk
+	})!
+	defer {
+		spec_prop.destroy()
+	}
+	mut r_second := run(&bg, &spec_prop, trial_nan_second_cb, unsafe { nil })!
+	defer {
+		r_second.destroy()
+	}
+	mut r_first := run(&bg, &spec_prop, trial_nan_first_cb, unsafe { nil })!
+	defer {
+		r_first.destroy()
+	}
+	m_second := r_second.find_metric('x') or { return error('missing metric x') }
+	m_first := r_first.find_metric('x') or { return error('missing metric x') }
+	assert math.is_nan(m_second.min_val) && math.is_nan(m_second.max_val)
+	assert math.is_nan(m_first.min_val) && math.is_nan(m_first.max_val)
+}
+
+fn test_hardening_cancel_status_preserved_on_variance_overflow() ! {
+	clk := observe.system_clock_ref(.system_utc)!
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	s := new_seed(random.seed_from_u64(42), .pcg32_v1)!
+	in_bytes := 'in'.bytes()
+	defer {
+		unsafe { in_bytes.free() }
+	}
+	in_dig := inspect.sha256_bytes(in_bytes)
+
+	// Canceled status must not be overwritten to .failed when partial replicates trigger
+	// Welford variance overflow during summary aggregation.
+	mut spec_cancel := new_experiment_spec(ExperimentConfig{
+		name:                     'cancel-var-ovf'
+		protocol:                 'v1'
+		version:                  '0.1.0'
+		env_label:                'ci'
+		toolchain:                make_test_pin()
+		input_digest:             in_dig
+		seed:                     s
+		replicates:               3
+		replicate_failure_policy: .stop_on_first_failure
+		max_metrics:              4
+		max_artifacts:            4
+		nan_policy:               .reject
+		clock:                    clk
+	})!
+	defer {
+		spec_cancel.destroy()
+	}
+	mut cctx, mut ch := bctx.with_cancel_bounded(mut bg, 2, 2)!
+	defer {
+		ch.close()
+		cctx.destroy()
+	}
+	mut st := CancelAfterTwoState{
+		handle: &ch
+	}
+	mut r_cancel := run(&cctx, &spec_cancel, trial_overflow_var_then_cancel_cb, unsafe { voidptr(&st) })!
+	defer {
+		r_cancel.destroy()
+	}
+	assert r_cancel.status() == .canceled
+	assert r_cancel.replicates_attempted() == 3
+	assert r_cancel.replicates_succeeded() == 2
+	assert r_cancel.replicates_failed() == 0
+	assert r_cancel.failure_code() == 0
+}
+
+fn trial_plain_fail_then_overflow_cb(ctx &bctx.Context, input &TrialInput, mut out TrialOutput, user_data voidptr) ! {
+	_ = ctx
+	_ = user_data
+	if input.replicate_index == 0 {
+		return error('plain failure')
+	}
+	if input.replicate_index == 1 {
+		out.record_metric('big', 1e200)!
+	} else {
+		out.record_metric('big', -1e200)!
+	}
+}
+
+fn trial_cancel_and_return_ctx_cb(ctx &bctx.Context, input &TrialInput, mut out TrialOutput, user_data voidptr) ! {
+	_ = input
+	_ = out
+	mut st := unsafe { &CancelAfterTwoState(user_data) }
+	st.handle.cancel()
+	ctx.check()!
+}
+
+fn test_hardening_final_replicate_cancel_provenance_and_foreign_meters() ! {
+	clk := observe.system_clock_ref(.system_utc)!
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	s := new_seed(random.seed_from_u64(42), .pcg32_v1)!
+	in_bytes := 'in'.bytes()
+	defer {
+		unsafe { in_bytes.free() }
+	}
+	in_dig := inspect.sha256_bytes(in_bytes)
+
+	// H4 & H2: canceling during FINAL replicate that also triggers aggregate max_metrics limit
+	// must report .canceled (not .failed) under both failure policies, and count attempted == 2.
+	mut spec_two := new_experiment_spec(ExperimentConfig{
+		name:                     'final-rep-cancel'
+		protocol:                 'v1'
+		version:                  '0.1.0'
+		env_label:                'ci'
+		toolchain:                make_test_pin()
+		input_digest:             in_dig
+		seed:                     s
+		replicates:               2
+		replicate_failure_policy: .stop_on_first_failure
+		max_metrics:              1
+		max_artifacts:            1
+		nan_policy:               .reject
+		clock:                    clk
+	})!
+	defer {
+		spec_two.destroy()
+	}
+	mut cctx2, mut ch2 := bctx.with_cancel_bounded(mut bg, 2, 2)!
+	defer {
+		ch2.close()
+		cctx2.destroy()
+	}
+	mut st2 := CancelAfterTwoState{
+		handle: &ch2
+	}
+	mut r_final := run(&cctx2, &spec_two, trial_cancel_on_second_cb, unsafe { voidptr(&st2) })!
+	defer {
+		r_final.destroy()
+	}
+	assert r_final.status() == .canceled
+	assert r_final.replicates_attempted() == 2
+	assert r_final.replicates_succeeded() == 1
+	assert r_final.replicates_failed() == 0
+	assert r_final.failure_code() == 0
+
+	// H2: same with .continue_and_record and aggregate max_artifacts exhaustion.
+	mut spec_two_cont := new_experiment_spec(ExperimentConfig{
+		name:                     'final-rep-cancel-art'
+		protocol:                 'v1'
+		version:                  '0.1.0'
+		env_label:                'ci'
+		toolchain:                make_test_pin()
+		input_digest:             in_dig
+		seed:                     s
+		replicates:               2
+		replicate_failure_policy: .continue_and_record
+		max_metrics:              1
+		max_artifacts:            1
+		nan_policy:               .reject
+		clock:                    clk
+	})!
+	defer {
+		spec_two_cont.destroy()
+	}
+	mut cctx2b, mut ch2b := bctx.with_cancel_bounded(mut bg, 2, 2)!
+	defer {
+		ch2b.close()
+		cctx2b.destroy()
+	}
+	mut st2b := CancelAfterTwoState{
+		handle: &ch2b
+	}
+	mut r_art_can := run(&cctx2b, &spec_two_cont, trial_cancel_on_artifact_limit_cb, unsafe { voidptr(&st2b) })!
+	defer {
+		r_art_can.destroy()
+	}
+	assert r_art_can.status() == .canceled
+	assert r_art_can.replicates_attempted() == 2
+	assert r_art_can.replicates_succeeded() == 1
+	assert r_art_can.replicates_failed() == 0
+	assert r_art_can.failure_code() == 0
+
+	// H4 & M1: callback returning ctx.check()! after cancel reports .canceled AND attempted == 1.
+	mut cctx3, mut ch3 := bctx.with_cancel_bounded(mut bg, 2, 2)!
+	defer {
+		ch3.close()
+		cctx3.destroy()
+	}
+	mut st3 := CancelAfterTwoState{
+		handle: &ch3
+	}
+	mut r_cb_can := run(&cctx3, &spec_two, trial_cancel_and_return_ctx_cb, unsafe { voidptr(&st3) })!
+	defer {
+		r_cb_can.destroy()
+	}
+	assert r_cb_can.status() == .canceled
+	assert r_cb_can.replicates_attempted() == 1
+	assert r_cb_can.replicates_succeeded() == 0
+	assert r_cb_can.replicates_failed() == 0
+
+	// M6: first replicate plain error('plain failure') (code 0, category .unknown) must not be
+	// overwritten by subsequent variance overflow during summary aggregation.
+	mut spec_prov := new_experiment_spec(ExperimentConfig{
+		name:                     'prov-preserve'
+		protocol:                 'v1'
+		version:                  '0.1.0'
+		env_label:                'ci'
+		toolchain:                make_test_pin()
+		input_digest:             in_dig
+		seed:                     s
+		replicates:               3
+		replicate_failure_policy: .continue_and_record
+		max_metrics:              4
+		max_artifacts:            4
+		nan_policy:               .reject
+		clock:                    clk
+	})!
+	defer {
+		spec_prov.destroy()
+	}
+	mut r_prov := run(&bg, &spec_prov, trial_plain_fail_then_overflow_cb, unsafe { nil })!
+	defer {
+		r_prov.destroy()
+	}
+	assert r_prov.status() == .failed
+	assert r_prov.replicates_failed() == 1
+	assert r_prov.failure_code() == 0
+	assert r_prov.failure_category() == .unknown
+
+	// M7: foreign registry handles rejected atomically in new_experiment_meters_from_handles,
+	// and histogram bucket cap failure leaves registry completely unmutated.
+	mut red1 := make_test_redactor()!
+	defer {
+		red1.destroy()
+	}
+	mut red2 := make_test_redactor()!
+	defer {
+		red2.destroy()
+	}
+	mut reg1 := meters.new_registry(meters.RegistryConfig{
+		max_metrics:           8
+		max_series_per_metric: 8
+		max_total_series:      32
+		max_labels_per_series: 4
+		max_label_key_bytes:   32
+		max_label_value_bytes: 32
+		max_histogram_buckets: 16
+		overflow_policy:       .reject
+		redactor:              red1.ref()!
+	})!
+	defer {
+		reg1.destroy()
+	}
+	mut reg2 := meters.new_registry(meters.RegistryConfig{
+		max_metrics:           8
+		max_series_per_metric: 8
+		max_total_series:      32
+		max_labels_per_series: 4
+		max_label_key_bytes:   32
+		max_label_value_bytes: 32
+		max_histogram_buckets: 16
+		overflow_policy:       .reject
+		redactor:              red2.ref()!
+	})!
+	defer {
+		reg2.destroy()
+	}
+	t_h1 := reg1.register_counter('t1', '1', 'trials')!
+	f_h1 := reg1.register_counter('f1', '1', 'fails')!
+	hbounds := [1.0, 10.0]
+	defer {
+		unsafe { hbounds.free() }
+	}
+	d_h2 := reg2.register_histogram('d2', 'ms', 'dur', hbounds)!
+	if mut em_bad := new_experiment_meters_from_handles(reg1, t_h1, f_h1, d_h2) {
+		em_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	mut snap1 := reg1.snapshot()!
+	defer {
+		snap1.destroy()
+	}
+	assert snap1.metrics.len == 2
+	assert snap1.metrics[0].series.len == 0 && snap1.metrics[1].series.len == 0
+
+	mut red3 := make_test_redactor()!
+	defer {
+		red3.destroy()
+	}
+	mut reg_small_hist := meters.new_registry(meters.RegistryConfig{
+		max_metrics:           8
+		max_series_per_metric: 8
+		max_total_series:      32
+		max_labels_per_series: 4
+		max_label_key_bytes:   32
+		max_label_value_bytes: 32
+		max_histogram_buckets: 2
+		overflow_policy:       .reject
+		redactor:              red3.ref()!
+	})!
+	defer {
+		reg_small_hist.destroy()
+	}
+	if mut em_sh := new_experiment_meters(reg_small_hist) {
+		em_sh.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	mut snap_sh := reg_small_hist.snapshot()!
+	defer {
+		snap_sh.destroy()
+	}
+	assert snap_sh.metrics.len == 0
+
+	// Rev L2: closed registry is rejected cleanly in new_experiment_meters_from_handles.
+	d_h1 := reg1.register_histogram('d1', 'ms', 'dur', hbounds)!
+	reg1.close()
+	if mut em_cl := new_experiment_meters_from_handles(reg1, t_h1, f_h1, d_h1) {
+		em_cl.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+}
