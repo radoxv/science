@@ -19,7 +19,7 @@ VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 FP_CFLAGS := -ffp-contract=off
 
-.PHONY: vmod-shim test fmt vet lsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance countergreen check package clean
+.PHONY: vmod-shim test fmt vet lsan lint tsan check check-ci-imports check-docs ext-probe drift-check drift-gate bridge-provenance countergreen check package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -135,6 +135,22 @@ countergreen:
 		"$${runner_args[@]}" --repo-root "$$repo"
 
 check: check-imports check-docs ext-probe fmt vet test lsan lint drift-check drift-gate bridge-provenance
+
+
+TSAN_TESTS := graph/graph_test.v
+
+tsan: vmod-shim
+	@mkdir -p .build/tsan
+	@for f in $(TSAN_TESTS); do \
+		slug="$${f%.v}"; \
+		slug="$${slug//\//_}"; \
+		out=".build/tsan/$$slug"; \
+		echo "[tsan] $$f"; \
+		VMODULES='$(VMODULES_PATH)' '$(V)' -nocache -skip-running -gc none -cc gcc -cflags '-O0 $(FP_CFLAGS) -fsanitize=thread' -o "$$out" "$$f"; \
+		TSAN_OPTIONS=halt_on_error=1 setarch "$$(uname -m)" -R "$$out"; \
+	done
+
+check-ci: check tsan
 
 package:
 	tools/package.sh science '$(VERSION)' '$(EPOCH)' '$(OUT)' $(if $(BIN),'$(BIN)')
