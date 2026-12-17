@@ -99,7 +99,10 @@ bipartite matching.
   `bfs_distances_direction_optimizing_with_reverse_into(ctx, source, rev, mut dst, cfg) !BfsReport`,
   `shortest_path(ctx, source, target, cfg) !Path`,
   `shortest_path_with_reverse(ctx, source, target, rev, cfg) !Path`
-  (Bellman-Ford rejects only source-reachable negative cycles; `.zero_one_bfs`
+  (Bellman-Ford rejects only source-reachable negative cycles and uses warm-started
+  exact two-tier Shewchuk repair within the shared `max_relaxations` budget whenever
+  floating-point rounding produces an exact path improvement, returning correctly
+  rounded IEEE-754 path costs; `.zero_one_bfs`
   runs in $O(V + E)$ with a fixed preallocated circular deque of capacity $2V$
   for finite integer weights in $\{0, 1\}$; `.dial_buckets` runs in worst-case
   $O(E + V \cdot (W + 1))$ time — classically $O(E + V \cdot W)$ for $W \ge 1$

@@ -64,6 +64,16 @@ fn alloc_buf_with_budget[T](count int, mut budget resources.Budget) !memory.Buff
 	}
 }
 
+fn checked_compressed_ptr_len(dim int) !int {
+	if dim <= 0 {
+		return errors.new_literal(err_invalid_shape, .invalid_input, 'sparse matrix dimensions must be positive')
+	}
+	if dim == max_int || !memory.check_array_metadata_cap(dim + 1, u64(sizeof(int))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'sparse matrix dimension overflow')
+	}
+	return dim + 1
+}
+
 fn check_slice_overlap_f64(x []f64, dst []f64, policy memory.AliasPolicy) ! {
 	if policy == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset alias policy')

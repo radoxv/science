@@ -4,6 +4,69 @@ All notable changes to `radoxv/science` are documented in this file.
 
 ## [Unreleased]
 
+- Harden `science.sparse` compressed-pointer and norm workspace bounds
+  (`new_csr`, `new_csc`, `new_csr_from_dense`, `Csr.transpose`, `Csr.to_csc`,
+  `Csc.to_csr`, `Coo.to_csr`, `Coo.to_csc`, `SparseBuilder.build_csr`,
+  `SparseBuilder.build_csc`, `SellMatrix.to_csr`, `Csr.norm(.l1)`) against
+  `max_int + 1` and byte-capacity overflows (`err_overflow`), and destroy
+  intercepted `IError` values in `SellMatrix` checked-arithmetic and `Coo`
+  helper `or` paths under `-gc none`.
+- Harden `science.solvers` numerical edge cases and convergence soundness:
+  - `solvers/ode.v`: max-scaled RMS error norm in RK45 (eliminating spurious
+    `.non_finite` when `ratio^2` overflows), strict subnormal step-rejection
+    progress in RK45, exact constant-stage `h*k` shortcut + two-tier Shewchuk +
+    double-double FMA `/6` + exact overflow-midpoint decidability in RK4,
+    non-finite intermediate stage guards before invoking user `rhs` under
+    `.reject`, quadratic workspace byte-capacity checks, and exact
+    FMA+Shewchuk compensated residual certification in Implicit Euler (with
+    scalar `n == 1` continuous-RHS IVT sign-bracketed root certification within
+    `tol`, FD-collapse rejection, and per-column/post-eval cooperative
+    cancellation). **Behavior tightening (for owner review):** coupled `n > 1`
+    Implicit Euler steps now fail closed with `.breakdown` instead of returning
+    an uncertified `.converged` whenever `tol` lies below the float64 residual
+    quantization floor (onset $h \cdot \lambda \gtrsim 3 \times 10^8$ at
+    `tol = 1e-8`, $||y|| \sim 1$; loosen `tol` above
+    $h \cdot ||J|| \cdot \varepsilon \cdot ||y||$ or reduce `h`).
+  - `solvers/linear.v`: classify CG `rz_new` and `p^T A p <= 0` exits via exact
+    exponent-banded FMA triple-product Shewchuk sign certification (classifying
+    rounding/underflow cancellation on SPD matrices as `.breakdown` and true
+    non-positive curvature as `.not_spd`), verify strict true residual at GMRES
+    restart entry in `.approx` mode (counting extra SpMVs in `evaluations`),
+    support subnormal Arnoldi normalization, check quadratic GMRES workspace
+    byte capacity, separate `.non_finite` from `.breakdown` in BiCGSTAB/GMRES
+    under `.propagate`, and destroy intercepted `IError` values in scaling
+    fallbacks.
+  - `solvers/bvp.v`: check `2 * inv_h2` diagonal overflow and workspace byte
+    capacity (`err_overflow`), and use magnitude-ordered opposite-sign TwoSum
+    compensated summation when both Dirichlet boundaries contribute to a single
+    interior node.
+  - `solvers/constrained.v`: use FMA-backed scale-aware factored Augmented
+    Lagrangian penalty evaluation and FMA multiplier updates, check Jacobian
+    workspace byte capacity, propagate non-finite Lagrangian gradients in
+    `kkt_proj_grad_norm`, and enforce KKT complementary slackness for inequality
+    constraints.
+- Harden `science.graph`: check node/edge staging workspace byte capacity before
+  `next_graph_id()` and `GraphBuilder.build()` allocations (`err_overflow`),
+  enforce strict weak ordering for `NaN` edge weights in `compare_edges`, reject
+  reachable non-finite weights across overflow-routing fallback paths, certify
+  exact Bellman-Ford shortest-path optimality and correctly rounded (Boldo-
+  Melquiond) IEEE-754 final path costs across both nonnegative and
+  negative-weight graphs via fresh predecessor-tree error bounds, local exact
+  tree certification (including `> 1e307` exact edges without extra
+  relaxations), and warm-started FIFO SPFA exact repair within the shared
+  `max_relaxations` budget (note: non-integer decimal graphs with rounding-level
+  path improvements may charge incremental repair relaxations against
+  `max_relaxations`), and destroy intercepted `IError` values in
+  `checked_mul_u64` error paths.
+- Harden `science.experiments`: propagate `NaN` order-invariantly in
+  `MetricSummary` extrema under `.propagate`, count every started replicate
+  callback in `replicates_attempted()`, honor cancellation/deadline precedence
+  across final replicates, aggregate-limit hits, and callback cancellation
+  without clobbering provenance, preserve first-replicate failure metadata when
+  `code == 0`, validate foreign registry handles atomically in
+  `new_experiment_meters_from_handles`, and register the histogram first in
+  `new_experiment_meters`.
+
 ## 0.3.0
 
 - Add additive `SELL-C-sigma` sparse matrix format (`SellMatrix`, `SellConfig`,

@@ -28,10 +28,11 @@ pub fn new_csc(rows int, cols int, col_ptr []int, row_idx []int, values []f64, n
 	if rows <= 0 || cols <= 0 {
 		return errors.new_literal(err_invalid_shape, .invalid_input, 'sparse matrix dimensions must be positive')
 	}
+	ptr_len := checked_compressed_ptr_len(cols)!
 	if nan_policy == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset nan policy')
 	}
-	if col_ptr.len != cols + 1 || row_idx.len != values.len {
+	if col_ptr.len != ptr_len || row_idx.len != values.len {
 		return errors.new_literal(err_invalid_structure, .invalid_input, 'invalid csc array lengths')
 	}
 	nnz := row_idx.len
@@ -265,7 +266,8 @@ pub fn (m &Csc) to_csr() !Csr {
 	if !m.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized csc matrix')
 	}
-	mut rp := alloc_buf[int](m.n_rows + 1)!
+	ptr_len := checked_compressed_ptr_len(m.n_rows)!
+	mut rp := alloc_buf[int](ptr_len)!
 	mut ok := false
 	defer {
 		if !ok {

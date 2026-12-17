@@ -83,7 +83,15 @@ constrained nonlinear optimization (`ConstrainedProblem`) built directly over
     and explicit `.step_underflow` / `.max_steps` termination.
   - `.implicit_euler`: A-stable backward Euler solving
     $y_{n+1} - h f(t_{n+1}, y_{n+1}) = y_n$ via Newton-Raphson with finite-difference
-    Jacobian and dense `linalg.lu` factorization.
+    Jacobian and dense `linalg.lu` factorization. Convergence requires the exact
+    compensated residual $||y_{n+1} - y_n - h f(t_{n+1}, y_{n+1})||_\infty$ to
+    satisfy `tol` (for scalar `n == 1` continuous RHS `f`, IVT sign-bracketed root
+    certification within `tol` handles the float64 representational floor; for
+    coupled `n > 1` stiff systems, strict residual convergence is required and steps
+    where `tol` sits below the float64 residual quantization floor — e.g.
+    $h \cdot \lambda \gtrsim 3 \times 10^8$ at `tol = 1e-8`, $||y|| \sim 1$ — fail
+    closed with `.breakdown` rather than returning an uncertified `.converged`, so
+    loosen `tol` above $h \cdot ||J|| \cdot \varepsilon \cdot ||y||$ or shrink `h`).
 - **`OdeSolution`**: owns `report()`, final state `copy_final_state_into(mut dst) !int`,
   and recorded trajectory (`point_count()`, `time_at(i) !f64`,
   `copy_state_at_into(mut dst, i) !int`), idempotent `destroy()`. When

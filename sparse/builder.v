@@ -133,14 +133,26 @@ pub fn (c &Coo) is_sorted_row_major() bool {
 		return true
 	}
 	for i := 0; i + 1 < c.count; i++ {
-		r0 := c.row_buf.at(i) or { return false }
-		r1 := c.row_buf.at(i + 1) or { return false }
+		r0 := c.row_buf.at(i) or {
+			errors.destroy_error(err)
+			return false
+		}
+		r1 := c.row_buf.at(i + 1) or {
+			errors.destroy_error(err)
+			return false
+		}
 		if r0 > r1 {
 			return false
 		}
 		if r0 == r1 {
-			c0 := c.col_buf.at(i) or { return false }
-			c1 := c.col_buf.at(i + 1) or { return false }
+			c0 := c.col_buf.at(i) or {
+				errors.destroy_error(err)
+				return false
+			}
+			c1 := c.col_buf.at(i + 1) or {
+				errors.destroy_error(err)
+				return false
+			}
 			if c0 > c1 {
 				return false
 			}
@@ -431,14 +443,26 @@ fn has_duplicates_by_sort(rv memory.View[int], cv memory.View[int], n int) bool 
 			for i < mid && j < right {
 				ai := order[i]
 				aj := order[j]
-				ri := rv.at(ai) or { return false }
-				rj := rv.at(aj) or { return false }
+				ri := rv.at(ai) or {
+					errors.destroy_error(err)
+					return false
+				}
+				rj := rv.at(aj) or {
+					errors.destroy_error(err)
+					return false
+				}
 				mut take_left := false
 				if ri < rj {
 					take_left = true
 				} else if ri == rj {
-					ci := cv.at(ai) or { return false }
-					cj := cv.at(aj) or { return false }
+					ci := cv.at(ai) or {
+						errors.destroy_error(err)
+						return false
+					}
+					cj := cv.at(aj) or {
+						errors.destroy_error(err)
+						return false
+					}
 					if ci <= cj {
 						take_left = true
 					}
@@ -478,10 +502,22 @@ fn has_duplicates_by_sort(rv memory.View[int], cv memory.View[int], n int) bool 
 	for i := 0; i + 1 < n; i++ {
 		a := order[i]
 		b := order[i + 1]
-		ra := rv.at(a) or { return false }
-		rb := rv.at(b) or { return false }
-		ca := cv.at(a) or { return false }
-		cb := cv.at(b) or { return false }
+		ra := rv.at(a) or {
+			errors.destroy_error(err)
+			return false
+		}
+		rb := rv.at(b) or {
+			errors.destroy_error(err)
+			return false
+		}
+		ca := cv.at(a) or {
+			errors.destroy_error(err)
+			return false
+		}
+		cb := cv.at(b) or {
+			errors.destroy_error(err)
+			return false
+		}
 		if ra == rb && ca == cb {
 			return true
 		}
@@ -499,18 +535,36 @@ pub fn (c &Coo) has_duplicates() bool {
 	}
 	if c.is_sorted_row_major() {
 		for i := 0; i + 1 < c.count; i++ {
-			r0 := c.row_buf.at(i) or { return false }
-			r1 := c.row_buf.at(i + 1) or { return false }
-			c0 := c.col_buf.at(i) or { return false }
-			c1 := c.col_buf.at(i + 1) or { return false }
+			r0 := c.row_buf.at(i) or {
+				errors.destroy_error(err)
+				return false
+			}
+			r1 := c.row_buf.at(i + 1) or {
+				errors.destroy_error(err)
+				return false
+			}
+			c0 := c.col_buf.at(i) or {
+				errors.destroy_error(err)
+				return false
+			}
+			c1 := c.col_buf.at(i + 1) or {
+				errors.destroy_error(err)
+				return false
+			}
 			if r0 == r1 && c0 == c1 {
 				return true
 			}
 		}
 		return false
 	}
-	rv := c.row_buf.as_view() or { return false }
-	cv := c.col_buf.as_view() or { return false }
+	rv := c.row_buf.as_view() or {
+		errors.destroy_error(err)
+		return false
+	}
+	cv := c.col_buf.as_view() or {
+		errors.destroy_error(err)
+		return false
+	}
 	if c.n_rows == max_int || c.n_rows > c.count {
 		return has_duplicates_by_sort(rv, cv, c.count)
 	}
@@ -519,7 +573,10 @@ pub fn (c &Coo) has_duplicates() bool {
 		unsafe { counts.free() }
 	}
 	for i := 0; i < c.count; i++ {
-		r := rv.at(i) or { return false }
+		r := rv.at(i) or {
+			errors.destroy_error(err)
+			return false
+		}
 		if r < 0 || r >= c.n_rows {
 			return false
 		}
@@ -553,8 +610,14 @@ pub fn (c &Coo) has_duplicates() bool {
 		write_pos[r] = counts[r]
 	}
 	for i := 0; i < c.count; i++ {
-		r := rv.at(i) or { return false }
-		col := cv.at(i) or { return false }
+		r := rv.at(i) or {
+			errors.destroy_error(err)
+			return false
+		}
+		col := cv.at(i) or {
+			errors.destroy_error(err)
+			return false
+		}
 		pos := write_pos[r]
 		scat_col[pos] = col
 		write_pos[r] = pos + 1
@@ -599,10 +662,8 @@ fn normalize_triplets_compressed(major_dim int, minor_dim int, major_view memory
 	if major_dim <= 0 || minor_dim <= 0 {
 		return errors.new_literal(err_invalid_shape, .invalid_input, 'sparse matrix dimensions must be positive')
 	}
-	if major_dim == max_int {
-		return errors.new_literal(err_overflow, .invalid_input, 'sparse matrix dimension overflow')
-	}
-	mut ptr_buf := alloc_buf[int](major_dim + 1)!
+	ptr_len := checked_compressed_ptr_len(major_dim)!
+	mut ptr_buf := alloc_buf[int](ptr_len)!
 	mut ok := false
 	defer {
 		if !ok {
@@ -796,7 +857,8 @@ pub fn (c &Coo) to_csr(dup DuplicatePolicy, zero_drop ZeroDropPolicy, drop_tol f
 	}
 	validate_norm_policies(dup, zero_drop, drop_tol, nan_policy)!
 	if c.count == 0 || !c.has_bufs {
-		mut rp := alloc_buf[int](c.n_rows + 1)!
+		ptr_len := checked_compressed_ptr_len(c.n_rows)!
+		mut rp := alloc_buf[int](ptr_len)!
 		return Csr{
 			n_rows:      c.n_rows
 			n_cols:      c.n_cols
@@ -831,7 +893,8 @@ pub fn (c &Coo) to_csc(dup DuplicatePolicy, zero_drop ZeroDropPolicy, drop_tol f
 	}
 	validate_norm_policies(dup, zero_drop, drop_tol, nan_policy)!
 	if c.count == 0 || !c.has_bufs {
-		mut cp := alloc_buf[int](c.n_cols + 1)!
+		ptr_len := checked_compressed_ptr_len(c.n_cols)!
+		mut cp := alloc_buf[int](ptr_len)!
 		return Csc{
 			n_rows:      c.n_rows
 			n_cols:      c.n_cols
@@ -1096,7 +1159,8 @@ pub fn (b &SparseBuilder) build_csr() !Csr {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized sparse builder')
 	}
 	if b.count == 0 {
-		mut rp := alloc_buf[int](b.cfg.rows + 1)!
+		ptr_len := checked_compressed_ptr_len(b.cfg.rows)!
+		mut rp := alloc_buf[int](ptr_len)!
 		return Csr{
 			n_rows:      b.cfg.rows
 			n_cols:      b.cfg.cols
@@ -1131,7 +1195,8 @@ pub fn (b &SparseBuilder) build_csc() !Csc {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized sparse builder')
 	}
 	if b.count == 0 {
-		mut cp := alloc_buf[int](b.cfg.cols + 1)!
+		ptr_len := checked_compressed_ptr_len(b.cfg.cols)!
+		mut cp := alloc_buf[int](ptr_len)!
 		return Csc{
 			n_rows:      b.cfg.rows
 			n_cols:      b.cfg.cols
