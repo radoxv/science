@@ -185,3 +185,7 @@ All notable changes to `radoxv/science` are documented in this file.
 - Add DRIFT behaviour contracts (5 contracts / 55 cases), law/oracle test
   suites, runnable examples, `-gc none` ASan/LSan/UBSan verification, and
   shared Linux/Windows CI and tagged SLSA release workflows.
+
+## [Unreleased]
+
+- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect).
