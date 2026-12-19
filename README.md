@@ -120,6 +120,7 @@ submodules:
 
 | Module | Import | Summary |
 | :--- | :--- | :--- |
+| [Root](docs/modules/science.md) | `import science` | Root package metadata (`version`, error code range bounds) |
 | [Sparse](docs/modules/sparse.md) | `import science.sparse` | `Csr`, `Csc`, `Coo`, `SellMatrix` (SELL-C-sigma), `SparseBuilder`, matrix-vector ops, `Preconditioner` (Identity, Jacobi, SSOR, ILU(0)) |
 | [Solvers](docs/modules/solvers.md) | `import science.solvers` | `LinearSolver` (CG, BiCGSTAB, GMRES), ODE `Integrator` (RK4, RK45, implicit Euler), 1D Poisson BVP, Augmented Lagrangian |
 | [Interval](docs/modules/interval.md) | `import science.interval` | Pure-value `Interval`, software-verified IEEE-754 EFT outward rounding, `Bound`, interval Newton step, `Uncertainty` |
