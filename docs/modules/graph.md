@@ -95,6 +95,10 @@ bipartite matching.
   `has_edge(src, dst) !bool`, `analyze_topology(ctx) !Topology`,
   `build_reverse_index(ctx) !ReverseIndex`,
   `bfs_distances_into(ctx, source, mut frontier, mut dst) !int`,
+  `bfs_distances_into_with_scratch(ctx, source, mut frontier, mut scratch, mut dst) !int`
+  (zero heap allocations on valid succeeding calls; error returns allocate `IError`; rejects overlapping `scratch`/`dst` with `err_invalid_policy`; error-atomic on `dst`; clears `frontier` on every traversal error exit),
+  `bfs_distances_in_place(ctx, source, mut frontier, mut dst) !int`
+  (zero heap allocations on valid succeeding calls; error returns allocate `IError`; explicitly non-atomic on `dst` once validation succeeds; private scratch buffers only; clears `frontier` on every traversal error exit),
   `bfs_distances_direction_optimizing_into(ctx, source, mut dst, cfg) !BfsReport`,
   `bfs_distances_direction_optimizing_with_reverse_into(ctx, source, rev, mut dst, cfg) !BfsReport`,
   `shortest_path(ctx, source, target, cfg) !Path`,

@@ -65,6 +65,33 @@ fn check_single_weight_err(w f64, cfg graph.ShortestPathConfig) !string {
 	return code
 }
 
+struct DriftBfsStepClock {
+mut:
+	ticks u64
+}
+
+fn drift_bfs_step_clock_now(ptr voidptr) u64 {
+	mut clk := unsafe { &DriftBfsStepClock(ptr) }
+	clk.ticks++
+	return clk.ticks
+}
+
+fn drift_bfs_graph(star bool) !graph.CsrGraph {
+	cfg := graph.strict_directed_builder_config(4, 3)!
+	mut b := graph.new_graph_builder(cfg)!
+	defer {
+		b.destroy()
+	}
+	b.add_edge(0, 1, 1.0)!
+	if star {
+		b.add_edge(0, 2, 1.0)!
+		b.add_edge(0, 3, 1.0)!
+	} else {
+		b.add_edge(1, 2, 1.0)!
+	}
+	return b.build()
+}
+
 fn run_graph_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	op := ctx.when_str(case_id, 'operation')!
 	mut ok := true
@@ -1135,6 +1162,144 @@ fn run_graph_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				xgraph_code.free()
 			}
 		}
+		'bfs_scratch_and_in_place_parity' {
+			mut g := drift_bfs_graph(false)!
+			mut bg := bctx.background()
+			mut expected := []int{len: 4}
+			mut dst := []int{len: 4}
+			mut in_place := []int{len: 4}
+			mut scratch := []int{len: 4}
+			defer {
+				g.destroy()
+				bg.destroy()
+				unsafe {
+					expected.free()
+					dst.free()
+					in_place.free()
+					scratch.free()
+				}
+			}
+			mut fr := graph.new_frontier(4, 4)!
+			defer {
+				fr.destroy()
+			}
+			n0 := g.node(0)!
+			frame_before = bits_fingerprint_int_slice(dst)
+			expected_reached := g.bfs_distances_into(&bg, n0, mut fr, mut expected)!
+			reached := g.bfs_distances_into_with_scratch(&bg, n0, mut fr, mut scratch, mut dst)!
+			in_place_reached := g.bfs_distances_in_place(&bg, n0, mut fr, mut in_place)!
+			int_out = i64(reached)
+			bool_out = reached == expected_reached && in_place_reached == expected_reached
+				&& dst == expected && in_place == expected
+			items = dst.map(f64(it))
+			frame_after = bits_fingerprint_int_slice(dst)
+			if frame_before != frame_after {
+				observed_writes = ['dst']
+			}
+		}
+		'bfs_scratch_overlap_and_atomic', 'bfs_mid_cancel_clears_frontier' {
+			samples := decode_f64_list_graph(ctx.when_any(case_id, 'samples')!)!
+			defer {
+				unsafe { samples.free() }
+			}
+			mut g := drift_bfs_graph(true)!
+			mut dst := samples.map(int(it))
+			mut scratch := []int{len: dst.len}
+			defer {
+				g.destroy()
+				unsafe {
+					dst.free()
+					scratch.free()
+				}
+			}
+			n0 := g.node(0)!
+			mut fr := graph.new_frontier(4, 4)!
+			defer {
+				fr.destroy()
+			}
+			frame_before = bits_fingerprint_int_slice(dst)
+			if op == 'bfs_scratch_overlap_and_atomic' {
+				lim := int(ctx.when_int(case_id, 'int_limit')!)
+				mut bg := bctx.background()
+				defer {
+					bg.destroy()
+				}
+				mut same := int(0)
+				if _ := g.bfs_distances_into_with_scratch(&bg, n0, mut fr, mut dst, mut dst) {
+				} else {
+					ok = false
+					same = errors.code_of(err)
+					err_code = '${same}'
+					category = errors.code_name(errors.category_of(err))
+					errors.destroy_error(err)
+				}
+				for i, v in dst {
+					assert v == int(samples[i])
+				}
+				mut shared_buf := []int{len: dst.len + 1}
+				defer {
+					unsafe { shared_buf.free() }
+				}
+				for i in 0 .. shared_buf.len {
+					shared_buf[i] = -9 - i
+				}
+				mut lo := unsafe { shared_buf[0..dst.len] }
+				mut mid := unsafe { shared_buf[1..] }
+				mut lo_mid := int(0)
+				if _ := g.bfs_distances_into_with_scratch(&bg, n0, mut fr, mut lo, mut mid) {
+				} else {
+					lo_mid = errors.code_of(err)
+					errors.destroy_error(err)
+				}
+				for i, v in shared_buf {
+					assert v == -9 - i
+				}
+				mut mid_lo := int(0)
+				if _ := g.bfs_distances_into_with_scratch(&bg, n0, mut fr, mut mid, mut lo) {
+				} else {
+					mid_lo = errors.code_of(err)
+					errors.destroy_error(err)
+				}
+				for i, v in shared_buf {
+					assert v == -9 - i
+				}
+				mut limited := graph.new_frontier(4, lim)!
+				defer {
+					limited.destroy()
+				}
+				mut overflow := int(0)
+				if _ := g.bfs_distances_into_with_scratch(&bg, n0, mut limited, mut scratch, mut dst) {
+				} else {
+					overflow = errors.code_of(err)
+					errors.destroy_error(err)
+				}
+				text_out = 'same=${same}|lo_mid=${lo_mid}|mid_lo=${mid_lo}|overflow=${overflow}'
+			} else {
+				mut clk := DriftBfsStepClock{}
+				src := bctx.new_monotonic_source(drift_bfs_step_clock_now, voidptr(&clk), 77)!
+				mut root := bctx.background_with_clock(src)!
+				defer {
+					root.destroy()
+				}
+				mut deadline, mut cancel_h := bctx.with_deadline_bounded(mut root, 3, 2, 2)!
+				defer {
+					cancel_h.close()
+					deadline.destroy()
+				}
+				// Tick 3 expires after node 0 has queued its three neighbors.
+				clk.ticks = 0
+				if _ := g.bfs_distances_into_with_scratch(&deadline, n0, mut fr, mut scratch, mut dst) {
+				} else {
+					ok = false
+					err_code = '${errors.code_of(err)}'
+					category = errors.code_name(errors.category_of(err))
+					errors.destroy_error(err)
+				}
+				bool_out = fr.is_empty()
+			}
+			items = dst.map(f64(it))
+			frame_after = bits_fingerprint_int_slice(dst)
+		}
 		else {
 			return error('unsupported science-graph operation: ${op}')
 		}
@@ -1209,6 +1374,9 @@ fn test_science_graph_contract() ! {
 		'bfs-direction-optimizing-undirected-and-directed-reverse-parity',
 		'bfs-direction-optimizing-budget-limit-error-atomic',
 		'bfs-direction-optimizing-config-and-cross-graph-reverse-fail-closed',
+		'bfs-distances-with-scratch-and-in-place-parity',
+		'bfs-distances-with-scratch-rejects-overlap-and-preserves-dst-on-overflow',
+		'bfs-distances-mid-traversal-deadline-clears-frontier',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'science-graph'

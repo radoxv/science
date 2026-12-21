@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "science-graph"
-intent = "Verify CsrGraph construction (including 0-edge graphs and fresh graph_id per rebuild), cross-graph NodeId rejection, Dijkstra/Bellman-Ford (source-reachable vs disconnected negative cycle)/DAG-DP/BFS/Beamer direction-optimizing BFS (with ReverseIndex, strict max_relaxations atomicity, and deterministic predecessor policy)/0-1 BFS/Dial circular-bucket shortest paths, Kahn topological sort, connected/weak/Tarjan SCC components, Hopcroft-Karp undirected bipartite matching (rejecting directed and odd-cycle graphs), FrontierPushOutcome bounded capacity and BFS overflow atomicity, Topology identity snapshot, cooperative cancellation/deadline, and fail-closed policies."
+intent = "Verify CsrGraph construction (including 0-edge graphs and fresh graph_id per rebuild), cross-graph NodeId rejection, Dijkstra/Bellman-Ford (source-reachable vs disconnected negative cycle)/DAG-DP/BFS (including zero-alloc bfs_distances_into_with_scratch and bfs_distances_in_place)/Beamer direction-optimizing BFS (with ReverseIndex, strict max_relaxations atomicity, and deterministic predecessor policy)/0-1 BFS/Dial circular-bucket shortest paths, Kahn topological sort, connected/weak/Tarjan SCC components, Hopcroft-Karp undirected bipartite matching (rejecting directed and odd-cycle graphs), FrontierPushOutcome bounded capacity and BFS overflow atomicity, Topology identity snapshot, cooperative cancellation/deadline, and fail-closed policies."
 
 [use]
 profile = "science-api@1"
@@ -197,8 +197,41 @@ then.category = "conflict"
 then.items = [-11.0, -22.0]
 then.text_output = "dcfg=232001|sp_miss=232001|sp_other=232001|uninit=232002|xgraph=232004"
 
+[cases.bfs-distances-with-scratch-and-in-place-parity]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "bfs_scratch_and_in_place_parity"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.bool_output = true
+then.items = [0.0, 1.0, 2.0, -1.0]
+
+[cases.bfs-distances-with-scratch-rejects-overlap-and-preserves-dst-on-overflow]
+at = ["unit"]
+writes = []
+when.operation = "bfs_scratch_overlap_and_atomic"
+when.int_limit = 2
+when.samples = [-9.0, -9.0, -9.0, -9.0]
+then.ok = false
+then.error_code = "232001"
+then.category = "invalid_input"
+then.items = [-9.0, -9.0, -9.0, -9.0]
+then.text_output = "same=232001|lo_mid=232001|mid_lo=232001|overflow=232014"
+
+[cases.bfs-distances-mid-traversal-deadline-clears-frontier]
+at = ["unit"]
+writes = []
+when.operation = "bfs_mid_cancel_clears_frontier"
+when.samples = [-7.0, -7.0, -7.0, -7.0]
+then.ok = false
+then.error_code = "232017"
+then.category = "timeout"
+then.bool_output = true
+then.items = [-7.0, -7.0, -7.0, -7.0]
+
 [approval]
-behavior_ref = "dr2b:da30ed9e7570"
+behavior_ref = "dr2b:090a77b2a616"
 assurance_ref = "dr2a:c1363a35f163"
 by = "Lukasz Radkiewicz"
-at = 2026-12-16T15:06:38Z
+at = 2026-12-21T13:26:37Z

@@ -2,6 +2,24 @@
 
 All notable changes to `radoxv/science` are documented in this file.
 
+## [Unreleased]
+
+- Add zero-alloc additive BFS variants on `CsrGraph` (`science/graph/structure.v`)
+  while keeping `bfs_distances_into` intact:
+  - `bfs_distances_into_with_scratch(ctx, source, mut frontier, mut scratch, mut dst) !int`:
+    zero heap allocations on valid succeeding calls (error returns allocate
+    `IError`), rejects overlapping `scratch`/`dst` with `err_invalid_policy`,
+    preserves error atomicity on `dst`, and clears `frontier` on every
+    traversal error exit (including mid-traversal cancellation/deadline).
+  - `bfs_distances_in_place(ctx, source, mut frontier, mut dst) !int`:
+    zero heap allocations on valid succeeding calls (error returns allocate
+    `IError`), explicitly documented non-atomic on `dst` once validation
+    succeeds (intended for private caller-owned scratch buffers), and clears
+    `frontier` on every traversal error exit.
+  - Add unit, error-atomicity, bidirectional partial-overlap + adjacent-slice,
+    mid-traversal deadline cancellation, and LSan regression tests in
+    `graph/graph_test.v`.
+
 ## 0.3.1
 - Harden `science.sparse` compressed-pointer and norm workspace bounds
   (`new_csr`, `new_csc`, `new_csr_from_dense`, `Csr.transpose`, `Csr.to_csc`,
