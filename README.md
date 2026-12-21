@@ -143,7 +143,7 @@ submodules:
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 65
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 68
 cases).
 
 ```sh

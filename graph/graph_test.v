@@ -301,6 +301,270 @@ fn test_frontier_outcomes_and_bfs_overflow_atomicity() ! {
 	b.destroy()
 }
 
+fn test_bfs_distances_with_scratch_and_in_place() ! {
+	cfg := strict_directed_builder_config(5, 5)!
+	mut b := new_graph_builder(cfg)!
+	defer {
+		b.destroy()
+	}
+	b.add_edge(0, 1, 1.0)!
+	b.add_edge(0, 2, 1.0)!
+	b.add_edge(1, 3, 1.0)!
+	b.add_edge(0, 3, 1.0)!
+	// Node 4 is unreachable from 0..3.
+	mut g := b.build()!
+	defer {
+		g.destroy()
+	}
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	n0 := g.node(0)!
+	n1 := g.node(1)!
+
+	mut f_small := new_frontier(5, 2)!
+	defer {
+		f_small.destroy()
+	}
+	mut f_ok := new_frontier(5, 5)!
+	defer {
+		f_ok.destroy()
+	}
+	mut f_narrow := new_frontier(4, 4)!
+	defer {
+		f_narrow.destroy()
+	}
+
+	mut scratch := [7, 7, 7, 7, 7]
+	defer {
+		unsafe { scratch.free() }
+	}
+	mut dst := [-9, -9, -9, -9, -9]
+	defer {
+		unsafe { dst.free() }
+	}
+	mut ref_dst := [-9, -9, -9, -9, -9]
+	defer {
+		unsafe { ref_dst.free() }
+	}
+
+	// Reject mismatched scratch length atomically
+	mut bad_scratch := [1, 2, 3]
+	defer {
+		unsafe { bad_scratch.free() }
+	}
+	if _ := g.bfs_distances_into_with_scratch(&bg, n0, mut f_ok, mut bad_scratch, mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert dst[0] == -9 && dst[1] == -9 && dst[2] == -9 && dst[3] == -9 && dst[4] == -9
+
+	// Reject aliasing between scratch and dst atomically (identical + partial both directions)
+	if _ := g.bfs_distances_into_with_scratch(&bg, n0, mut f_ok, mut dst, mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	assert dst[0] == -9 && dst[1] == -9 && dst[2] == -9 && dst[3] == -9 && dst[4] == -9
+
+	mut shared_buf := []int{len: 10, init: -9}
+	defer {
+		unsafe { shared_buf.free() }
+	}
+	mut view_lo := unsafe { shared_buf[0..5] }
+	mut view_mid := unsafe { shared_buf[1..6] }
+	mut view_hi := unsafe { shared_buf[5..10] }
+	// scratch starts inside dst
+	if _ := g.bfs_distances_into_with_scratch(&bg, n0, mut f_ok, mut view_mid, mut view_lo) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	assert shared_buf[0] == -9 && shared_buf[4] == -9
+	// dst starts inside scratch
+	if _ := g.bfs_distances_into_with_scratch(&bg, n0, mut f_ok, mut view_lo, mut view_mid) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	assert shared_buf[1] == -9 && shared_buf[5] == -9
+	// adjacent non-overlapping sub-slices must succeed
+	r_adj := g.bfs_distances_into_with_scratch(&bg, n0, mut f_ok, mut view_lo, mut view_hi)!
+	assert r_adj == 4
+	assert view_hi[0] == 0 && view_hi[1] == 1 && view_hi[2] == 1 && view_hi[3] == 1
+		&& view_hi[4] == -1
+
+	// Reject frontier max_nodes < node_count atomically
+	if _ := g.bfs_distances_into_with_scratch(&bg, n0, mut f_narrow, mut scratch, mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert dst[0] == -9 && dst[1] == -9 && dst[2] == -9 && dst[3] == -9 && dst[4] == -9
+
+	// Overflow atomicity: dst stays sentinel and frontier is cleared
+	if _ := g.bfs_distances_into_with_scratch(&bg, n0, mut f_small, mut scratch, mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert dst[0] == -9 && dst[1] == -9 && dst[2] == -9 && dst[3] == -9 && dst[4] == -9
+	assert f_small.is_empty()
+
+	// Pre-canceled context atomicity
+	mut cctx, mut cancel_h := bctx.with_cancel_bounded(mut bg, 2, 2)!
+	defer {
+		cancel_h.close()
+		cctx.destroy()
+	}
+	cancel_h.cancel()
+	if _ := g.bfs_distances_into_with_scratch(&cctx, n0, mut f_ok, mut scratch, mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+	assert dst[0] == -9 && dst[1] == -9 && dst[2] == -9 && dst[3] == -9 && dst[4] == -9
+
+	// Parity vs bfs_distances_into across repeated calls (verifies scratch reset)
+	r0_ref := g.bfs_distances_into(&bg, n0, mut f_ok, mut ref_dst)!
+	r0_s := g.bfs_distances_into_with_scratch(&bg, n0, mut f_ok, mut scratch, mut dst)!
+	assert r0_s == r0_ref
+	assert r0_s == 4
+	assert dst == ref_dst
+	assert dst[0] == 0 && dst[1] == 1 && dst[2] == 1 && dst[3] == 1 && dst[4] == -1
+
+	r1_ref := g.bfs_distances_into(&bg, n1, mut f_ok, mut ref_dst)!
+	r1_s := g.bfs_distances_into_with_scratch(&bg, n1, mut f_ok, mut scratch, mut dst)!
+	assert r1_s == r1_ref
+	assert r1_s == 2
+	assert dst == ref_dst
+	assert dst[0] == -1 && dst[1] == 0 && dst[2] == -1 && dst[3] == 1 && dst[4] == -1
+
+	// bfs_distances_in_place validation leaves dst unchanged; overflow clears frontier
+	mut ip_dst := [-5, -5, -5, -5, -5]
+	defer {
+		unsafe { ip_dst.free() }
+	}
+	if _ := g.bfs_distances_in_place(&cctx, n0, mut f_ok, mut ip_dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+	assert ip_dst[0] == -5 && ip_dst[1] == -5 && ip_dst[2] == -5 && ip_dst[3] == -5
+		&& ip_dst[4] == -5
+	if _ := g.bfs_distances_in_place(&bg, n0, mut f_small, mut ip_dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert f_small.is_empty()
+
+	// bfs_distances_in_place parity across repeated calls
+	r0_ip := g.bfs_distances_in_place(&bg, n0, mut f_ok, mut ip_dst)!
+	assert r0_ip == 4
+	assert ip_dst[0] == 0 && ip_dst[1] == 1 && ip_dst[2] == 1 && ip_dst[3] == 1 && ip_dst[4] == -1
+	r1_ip := g.bfs_distances_in_place(&bg, n1, mut f_ok, mut ip_dst)!
+	assert r1_ip == 2
+	assert ip_dst[0] == -1 && ip_dst[1] == 0 && ip_dst[2] == -1 && ip_dst[3] == 1 && ip_dst[4] == -1
+}
+
+struct BfsStepClock {
+mut:
+	ticks u64
+}
+
+fn bfs_step_clock_now(ptr voidptr) u64 {
+	mut c := unsafe { &BfsStepClock(ptr) }
+	c.ticks++
+	return c.ticks
+}
+
+fn test_bfs_mid_traversal_cancel_clears_frontier() ! {
+	cfg := strict_directed_builder_config(5, 4)!
+	mut b := new_graph_builder(cfg)!
+	defer {
+		b.destroy()
+	}
+	// Star from node 0 to 1, 2, 3, 4 so popping 0 fills the frontier before popping 1.
+	b.add_edge(0, 1, 1.0)!
+	b.add_edge(0, 2, 1.0)!
+	b.add_edge(0, 3, 1.0)!
+	b.add_edge(0, 4, 1.0)!
+	mut g := b.build()!
+	defer {
+		g.destroy()
+	}
+	n0 := g.node(0)!
+	mut fr := new_frontier(5, 5)!
+	defer {
+		fr.destroy()
+	}
+	mut scratch := [7, 7, 7, 7, 7]
+	defer {
+		unsafe { scratch.free() }
+	}
+	mut dst := [-9, -9, -9, -9, -9]
+	defer {
+		unsafe { dst.free() }
+	}
+
+	mut clk := BfsStepClock{}
+	src := bctx.new_monotonic_source(bfs_step_clock_now, voidptr(&clk), 77)!
+	mut root := bctx.background_with_clock(src)!
+	defer {
+		root.destroy()
+	}
+	mut dctx, mut cancel_h := bctx.with_deadline_bounded(mut root, 3, 2, 2)!
+	defer {
+		cancel_h.close()
+		dctx.destroy()
+	}
+
+	// Reset ticks so call 1 (entry check) = 1, call 2 (pop 0, pushes 1..4) = 2,
+	// call 3 (pop 1 while 2..4 remain queued) = 3 >= deadline 3.
+	clk.ticks = 0
+	if _ := g.bfs_distances_into_with_scratch(&dctx, n0, mut fr, mut scratch, mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		errors.destroy_error(err)
+	}
+	assert fr.is_empty()
+	assert dst[0] == -9 && dst[1] == -9 && dst[2] == -9 && dst[3] == -9 && dst[4] == -9
+
+	// Same check on bfs_distances_in_place with a fresh context: frontier is cleared on mid-traversal cancel.
+	mut clk2 := BfsStepClock{}
+	src2 := bctx.new_monotonic_source(bfs_step_clock_now, voidptr(&clk2), 78)!
+	mut root2 := bctx.background_with_clock(src2)!
+	defer {
+		root2.destroy()
+	}
+	mut dctx2, mut cancel_h2 := bctx.with_deadline_bounded(mut root2, 3, 2, 2)!
+	defer {
+		cancel_h2.close()
+		dctx2.destroy()
+	}
+	clk2.ticks = 0
+	if _ := g.bfs_distances_in_place(&dctx2, n0, mut fr, mut scratch) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		errors.destroy_error(err)
+	}
+	assert fr.is_empty()
+}
+
 fn test_shortest_paths_dijkstra_bellman_ford_dag_dp_and_bfs() ! {
 	cfg := GraphBuilderConfig{
 		node_count:       5

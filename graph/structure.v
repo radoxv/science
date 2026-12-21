@@ -900,3 +900,117 @@ pub fn (g &CsrGraph) bfs_distances_into(ctx &bctx.Context, source NodeId, mut fr
 	unsafe { tmp_dist.free() }
 	return reached_count
 }
+
+fn int_slices_overlap(a []int, b []int) bool {
+	if a.len == 0 || b.len == 0 {
+		return false
+	}
+	a_start := uint(a.data)
+	b_start := uint(b.data)
+	a_bytes := uint(a.len) * uint(sizeof(int))
+	b_bytes := uint(b.len) * uint(sizeof(int))
+	if a_start <= b_start {
+		return (b_start - a_start) < a_bytes
+	}
+	return (a_start - b_start) < b_bytes
+}
+
+fn (g &CsrGraph) bfs_distances_fill(ctx &bctx.Context, s int, mut frontier Frontier, mut dist []int) !int {
+	mut ok := false
+	defer {
+		if !ok {
+			frontier.clear()
+		}
+	}
+	for i := 0; i < g.n_nodes; i++ {
+		dist[i] = -1
+	}
+	frontier.clear()
+	init_outcome := frontier.try_push(s)!
+	if init_outcome == .full {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'frontier capacity exceeded')
+	}
+	dist[s] = 0
+	mut reached_count := 1
+	for {
+		u := frontier.pop() or { break }
+		check_ctx(ctx)!
+		if g.has_arc_bufs {
+			start := g.offsets.at(u)!
+			end := g.offsets.at(u + 1)!
+			for e := start; e < end; e++ {
+				v := g.neighbors.at(e)!
+				if dist[v] == -1 {
+					outcome := frontier.try_push(v)!
+					if outcome == .full {
+						return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'frontier capacity exceeded')
+					}
+					dist[v] = dist[u] + 1
+					reached_count++
+				}
+			}
+		}
+	}
+	ok = true
+	return reached_count
+}
+
+// bfs_distances_into_with_scratch runs BFS from `source` using caller-owned
+// bounded `frontier` and reusable `scratch` buffer, writing hop distances
+// (`-1` if unreachable) into `dst`. Performs zero heap allocations on valid
+// succeeding calls (error returns allocate an `IError` object) and preserves
+// error atomicity on `dst`: all validation runs first (including rejecting
+// overlapping `scratch` and `dst` with `err_invalid_policy`), and results are
+// staged in `scratch` before copying into `dst`. Clears `frontier` on every
+// error exit during traversal (including mid-traversal `ctx` cancellation and
+// frontier capacity overflow).
+pub fn (g &CsrGraph) bfs_distances_into_with_scratch(ctx &bctx.Context, source NodeId, mut frontier Frontier, mut scratch []int, mut dst []int) !int {
+	s := g.validate_node(source)!
+	if !frontier.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized frontier')
+	}
+	check_ctx(ctx)!
+	if dst.len != g.n_nodes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'destination slice length must equal node_count')
+	}
+	if scratch.len != g.n_nodes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'scratch slice length must equal node_count')
+	}
+	if int_slices_overlap(scratch, dst) {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'scratch and destination slices must not overlap')
+	}
+	if frontier.max_nodes() < g.n_nodes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'frontier max_nodes smaller than graph node_count')
+	}
+	reached_count := g.bfs_distances_fill(ctx, s, mut frontier, mut scratch)!
+	for i := 0; i < g.n_nodes; i++ {
+		dst[i] = scratch[i]
+	}
+	return reached_count
+}
+
+// bfs_distances_in_place runs BFS from `source` using caller-owned bounded
+// `frontier`, writing hop distances (`-1` if unreachable) directly into `dst`
+// with zero heap allocations on valid succeeding calls (error returns allocate
+// an `IError` object).
+//
+// WARNING: unlike `bfs_distances_into` and `bfs_distances_into_with_scratch`,
+// this method is NOT error-atomic on `dst` once validation succeeds: partial
+// distances may remain in `dst` if `ctx` is canceled or `frontier` overflows
+// mid-traversal. Pass only a private caller-owned scratch buffer. Clears
+// `frontier` on every error exit during traversal (including mid-traversal
+// `ctx` cancellation and frontier capacity overflow).
+pub fn (g &CsrGraph) bfs_distances_in_place(ctx &bctx.Context, source NodeId, mut frontier Frontier, mut dst []int) !int {
+	s := g.validate_node(source)!
+	if !frontier.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized frontier')
+	}
+	check_ctx(ctx)!
+	if dst.len != g.n_nodes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'destination slice length must equal node_count')
+	}
+	if frontier.max_nodes() < g.n_nodes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'frontier max_nodes smaller than graph node_count')
+	}
+	return g.bfs_distances_fill(ctx, s, mut frontier, mut dst)
+}
