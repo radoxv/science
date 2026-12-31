@@ -4,6 +4,8 @@ All notable changes to `radoxv/science` are documented in this file.
 
 ## [Unreleased]
 
+- Split shortest-path dispatch and Bellman-Ford certification into private helpers without changing results or relaxation accounting.
+
 ## 0.3.2
 
 - Reduce heap staging in sparse kernels without weakening error atomicity, and exercise concurrent reads of a shared graph under ThreadSanitizer.
