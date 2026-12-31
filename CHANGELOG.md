@@ -4,6 +4,8 @@ All notable changes to `radoxv/science` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.2
+
 - Reduce heap staging in sparse kernels without weakening error atomicity, and exercise concurrent reads of a shared graph under ThreadSanitizer.
 
 - Add zero-alloc additive BFS variants on `CsrGraph` (`science/graph/structure.v`)
