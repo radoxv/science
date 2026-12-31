@@ -1036,216 +1036,15 @@ fn (g &CsrGraph) check_reachable_negative_cycle(ctx &bctx.Context, reached []boo
 			comp_has_neg.free()
 		}
 	}
-	mut timer := 0
-	mut n_comps := 0
-	for root := 0; root < n; root++ {
-		if !reached[root] || dfn[root] != -1 {
-			continue
-		}
-		check_ctx(ctx)!
-		dfn[root] = timer
-		low[root] = timer
-		timer++
-		on_stack[root] = true
-		tarjan_stack << root
-		rs := g.offsets.at(root)!
-		re := g.offsets.at(root + 1)!
-		call_stack << TarjanFrame{
-			u:        root
-			edge_idx: rs
-			end_idx:  re
-		}
-		for call_stack.len > 0 {
-			check_ctx(ctx)!
-			top_idx := call_stack.len - 1
-			u := call_stack[top_idx].u
-			e_idx := call_stack[top_idx].edge_idx
-			e_end := call_stack[top_idx].end_idx
-			if e_idx < e_end {
-				call_stack[top_idx].edge_idx = e_idx + 1
-				v := g.neighbors.at(e_idx)!
-				if !reached[v] {
-					continue
-				}
-				if dfn[v] == -1 {
-					dfn[v] = timer
-					low[v] = timer
-					timer++
-					on_stack[v] = true
-					tarjan_stack << v
-					vs := g.offsets.at(v)!
-					ve := g.offsets.at(v + 1)!
-					call_stack << TarjanFrame{
-						u:        v
-						edge_idx: vs
-						end_idx:  ve
-					}
-				} else if on_stack[v] && dfn[v] < low[u] {
-					low[u] = dfn[v]
-				}
-			} else {
-				call_stack.delete_last()
-				if call_stack.len > 0 {
-					p := call_stack[call_stack.len - 1].u
-					if low[u] < low[p] {
-						low[p] = low[u]
-					}
-				}
-				if low[u] == dfn[u] {
-					cid := n_comps
-					n_comps++
-					mut sz := 0
-					for {
-						w := tarjan_stack[tarjan_stack.len - 1]
-						tarjan_stack.delete_last()
-						on_stack[w] = false
-						comp_id[w] = cid
-						sz++
-						if w == u {
-							break
-						}
-					}
-					comp_size << sz
-					comp_has_neg << false
-				}
-			}
-		}
-	}
+	n_comps := g.bf_partition_reachable(ctx, reached, mut dfn, mut low, mut on_stack,
+		mut tarjan_stack, mut call_stack, mut comp_id, mut comp_size, mut comp_has_neg)!
 
-	// Reject reachable negative self-loops immediately and flag non-trivial SCCs with negative intra-SCC edges.
-	mut max_neg_scc := 0
-	for u := 0; u < n; u++ {
-		if !reached[u] {
-			continue
-		}
-		cid := comp_id[u]
-		start := g.offsets.at(u)!
-		end := g.offsets.at(u + 1)!
-		for e := start; e < end; e++ {
-			v := g.neighbors.at(e)!
-			w := g.weights.at(e)!
-			if v == u && w < 0.0 {
-				return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
-			}
-			if comp_id[v] == cid && comp_size[cid] >= 2 && w < 0.0 {
-				comp_has_neg[cid] = true
-				if comp_size[cid] > max_neg_scc {
-					max_neg_scc = comp_size[cid]
-				}
-			}
-		}
-	}
+	max_neg_scc := g.bf_flag_negative_components(reached, comp_id, comp_size, mut comp_has_neg)!
 	if max_neg_scc == 0 {
 		return
 	}
 
-	// Size exact two-tier expansion workspace strictly to the largest flagged SCC (not n_nodes).
-	lo_cells := checked_exp2_cells(max_neg_scc, bf_lo_cap)!
-	hi_cells := checked_exp2_cells(max_neg_scc, bf_hi_cap)!
-	mut comp_off := []int{len: n_comps + 1, init: 0}
-	mut comp_cur := []int{len: n_comps, init: 0}
-	mut comp_nodes := []int{len: n, init: 0}
-	mut slot_of := []int{len: n, init: -1}
-	mut d_lo := []f64{len: lo_cells, init: 0.0}
-	mut d_hi := []f64{len: hi_cells, init: 0.0}
-	mut d_lo_len := []int{len: max_neg_scc, init: 0}
-	mut d_hi_len := []int{len: max_neg_scc, init: 0}
-	mut cand_lo := []f64{len: bf_lo_cap, init: 0.0}
-	mut cand_hi := []f64{len: bf_hi_cap, init: 0.0}
-	mut s_lo := []f64{len: bf_lo_cap, init: 0.0}
-	mut s_hi := []f64{len: bf_hi_cap, init: 0.0}
-	mut t_lo := []f64{len: bf_lo_cap, init: 0.0}
-	mut t_hi := []f64{len: bf_hi_cap, init: 0.0}
-	defer {
-		unsafe {
-			comp_off.free()
-			comp_cur.free()
-			comp_nodes.free()
-			slot_of.free()
-			d_lo.free()
-			d_hi.free()
-			d_lo_len.free()
-			d_hi_len.free()
-			cand_lo.free()
-			cand_hi.free()
-			s_lo.free()
-			s_hi.free()
-			t_lo.free()
-			t_hi.free()
-		}
-	}
-	for cid := 0; cid < n_comps; cid++ {
-		comp_off[cid + 1] = comp_off[cid] + comp_size[cid]
-		comp_cur[cid] = comp_off[cid]
-	}
-	for u := 0; u < n; u++ {
-		cid := comp_id[u]
-		if cid >= 0 {
-			pos := comp_cur[cid]
-			comp_nodes[pos] = u
-			comp_cur[cid] = pos + 1
-		}
-	}
-
-	for cid := 0; cid < n_comps; cid++ {
-		if !comp_has_neg[cid] {
-			continue
-		}
-		m_start := comp_off[cid]
-		m_end := comp_off[cid + 1]
-		m_len := m_end - m_start
-		for mi := 0; mi < m_len; mi++ {
-			slot_of[comp_nodes[m_start + mi]] = mi
-			d_lo_len[mi] = 0
-			d_hi_len[mi] = 0
-		}
-		for pass := 0; pass < m_len; pass++ {
-			check_ctx(ctx)!
-			mut updated := false
-			for mi := 0; mi < m_len; mi++ {
-				u := comp_nodes[m_start + mi]
-				start := g.offsets.at(u)!
-				end := g.offsets.at(u + 1)!
-				u_lo_off := mi * bf_lo_cap
-				u_hi_off := mi * bf_hi_cap
-				for e := start; e < end; e++ {
-					v := g.neighbors.at(e)!
-					if comp_id[v] != cid {
-						continue
-					}
-					unsafe {
-						*relaxed = *relaxed + 1
-					}
-					check_relax_limit(unsafe { *relaxed }, lim)!
-					w := g.weights.at(e)!
-					cl, ch := exp2_add_f64(d_lo, u_lo_off, d_lo_len[mi], d_hi, u_hi_off,
-						d_hi_len[mi], w, mut cand_lo, mut cand_hi, mut t_lo, mut t_hi)!
-					vs := slot_of[v]
-					v_lo_off := vs * bf_lo_cap
-					v_hi_off := vs * bf_hi_cap
-					cmp_res := exp2_cmp(cand_lo, cl, cand_hi, ch, d_lo, v_lo_off, d_lo_len[vs],
-						d_hi, v_hi_off, d_hi_len[vs], mut s_lo, mut s_hi, mut t_lo, mut t_hi)!
-					if cmp_res < 0 {
-						if pass == m_len - 1 {
-							return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
-						}
-						for i := 0; i < cl; i++ {
-							d_lo[v_lo_off + i] = cand_lo[i]
-						}
-						for i := 0; i < ch; i++ {
-							d_hi[v_hi_off + i] = cand_hi[i]
-						}
-						d_lo_len[vs] = cl
-						d_hi_len[vs] = ch
-						updated = true
-					}
-				}
-			}
-			if !updated {
-				break
-			}
-		}
-	}
+	return g.bf_check_negative_components(ctx, comp_id, comp_size, comp_has_neg, n_comps, max_neg_scc, mut relaxed, lim)
 }
 
 // bellman_ford_exact_fallback recomputes exact shortest-path distances and an acyclic
@@ -1412,6 +1211,24 @@ fn bf_exact_tree_path_cost(s int, t int, parent []int, parent_w []f64) !f64 {
 	return dt
 }
 
+// Owns the exact tree distances, expansion scratch, and repair queue.
+struct BfExactTreeWorkspace {
+mut:
+	node_to_idx []int
+	ex_lo       []f64
+	ex_hi       []f64
+	ex_lo_len   []int
+	ex_hi_len   []int
+	cand_lo     []f64
+	cand_hi     []f64
+	s_lo        []f64
+	s_hi        []f64
+	t_lo        []f64
+	t_hi        []f64
+	q           []int
+	in_q        []bool
+}
+
 // bf_certify_exact_tree_edges builds exact two-tier tree distances E(x) along `order`
 // (O(reached_n), 0 relaxations) and verifies E(v) <= E(u) + w on every reachable edge.
 // When any edge strictly improves E(v), it runs warm-started FIFO SPFA exact repair
@@ -1422,38 +1239,40 @@ fn (g &CsrGraph) bf_certify_exact_tree_edges(ctx &bctx.Context, t int, reached [
 	r_n := order.len
 	lo_cells := checked_exp2_cells(r_n, bf_lo_cap)!
 	hi_cells := checked_exp2_cells(r_n, bf_hi_cap)!
-	mut node_to_idx := []int{len: g.n_nodes, init: -1}
-	mut ex_lo := []f64{len: lo_cells, init: 0.0}
-	mut ex_hi := []f64{len: hi_cells, init: 0.0}
-	mut ex_lo_len := []int{len: r_n, init: 0}
-	mut ex_hi_len := []int{len: r_n, init: 0}
-	mut cand_lo := []f64{len: bf_lo_cap, init: 0.0}
-	mut cand_hi := []f64{len: bf_hi_cap, init: 0.0}
-	mut s_lo := []f64{len: bf_lo_cap, init: 0.0}
-	mut s_hi := []f64{len: bf_hi_cap, init: 0.0}
-	mut t_lo := []f64{len: bf_lo_cap, init: 0.0}
-	mut t_hi := []f64{len: bf_hi_cap, init: 0.0}
-	mut q := []int{len: r_n, init: 0}
-	mut in_q := []bool{len: r_n, init: false}
+	mut scratch := BfExactTreeWorkspace{
+		node_to_idx: []int{len: g.n_nodes, init: -1}
+		ex_lo:       []f64{len: lo_cells, init: 0.0}
+		ex_hi:       []f64{len: hi_cells, init: 0.0}
+		ex_lo_len:   []int{len: r_n, init: 0}
+		ex_hi_len:   []int{len: r_n, init: 0}
+		cand_lo:     []f64{len: bf_lo_cap, init: 0.0}
+		cand_hi:     []f64{len: bf_hi_cap, init: 0.0}
+		s_lo:        []f64{len: bf_lo_cap, init: 0.0}
+		s_hi:        []f64{len: bf_hi_cap, init: 0.0}
+		t_lo:        []f64{len: bf_lo_cap, init: 0.0}
+		t_hi:        []f64{len: bf_hi_cap, init: 0.0}
+		q:           []int{len: r_n, init: 0}
+		in_q:        []bool{len: r_n, init: false}
+	}
 	defer {
 		unsafe {
-			node_to_idx.free()
-			ex_lo.free()
-			ex_hi.free()
-			ex_lo_len.free()
-			ex_hi_len.free()
-			cand_lo.free()
-			cand_hi.free()
-			s_lo.free()
-			s_hi.free()
-			t_lo.free()
-			t_hi.free()
-			q.free()
-			in_q.free()
+			scratch.node_to_idx.free()
+			scratch.ex_lo.free()
+			scratch.ex_hi.free()
+			scratch.ex_lo_len.free()
+			scratch.ex_hi_len.free()
+			scratch.cand_lo.free()
+			scratch.cand_hi.free()
+			scratch.s_lo.free()
+			scratch.s_hi.free()
+			scratch.t_lo.free()
+			scratch.t_hi.free()
+			scratch.q.free()
+			scratch.in_q.free()
 		}
 	}
 	for k := 0; k < r_n; k++ {
-		node_to_idx[order[k]] = k
+		scratch.node_to_idx[order[k]] = k
 	}
 	for k := 1; k < r_n; k++ {
 		if (k & 1023) == 0 {
@@ -1461,197 +1280,38 @@ fn (g &CsrGraph) bf_certify_exact_tree_edges(ctx &bctx.Context, t int, reached [
 		}
 		node := order[k]
 		p := parent[node]
-		p_idx := node_to_idx[p]
+		p_idx := scratch.node_to_idx[p]
 		if p_idx < 0 {
 			return 1
 		}
-		cl, ch := exp2_add_f64(ex_lo, p_idx * bf_lo_cap, ex_lo_len[p_idx], ex_hi, p_idx * bf_hi_cap,
-			ex_hi_len[p_idx], parent_w[node], mut cand_lo, mut cand_hi, mut t_lo, mut t_hi)!
+		cl, ch := exp2_add_f64(scratch.ex_lo, p_idx * bf_lo_cap, scratch.ex_lo_len[p_idx], scratch.ex_hi, p_idx * bf_hi_cap,
+			scratch.ex_hi_len[p_idx], parent_w[node], mut scratch.cand_lo, mut scratch.cand_hi, mut scratch.t_lo, mut scratch.t_hi)!
 		k_lo_off := k * bf_lo_cap
 		k_hi_off := k * bf_hi_cap
 		for i := 0; i < cl; i++ {
-			ex_lo[k_lo_off + i] = cand_lo[i]
+			scratch.ex_lo[k_lo_off + i] = scratch.cand_lo[i]
 		}
 		for i := 0; i < ch; i++ {
-			ex_hi[k_hi_off + i] = cand_hi[i]
+			scratch.ex_hi[k_hi_off + i] = scratch.cand_hi[i]
 		}
-		ex_lo_len[k] = cl
-		ex_hi_len[k] = ch
+		scratch.ex_lo_len[k] = cl
+		scratch.ex_hi_len[k] = ch
 	}
-	mut q_head := 0
-	mut q_tail := 0
-	mut q_len := 0
-	for u := 0; u < g.n_nodes; u++ {
-		if !reached[u] {
-			continue
-		}
-		if (u & 1023) == 0 {
-			check_ctx(ctx)!
-		}
-		u_idx := node_to_idx[u]
-		if u_idx < 0 {
-			return 1
-		}
-		start := g.offsets.at(u)!
-		end := g.offsets.at(u + 1)!
-		for e := start; e < end; e++ {
-			v := g.neighbors.at(e)!
-			w := g.weights.at(e)!
-			if !math.is_finite(w) {
-				return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
-			}
-			if v == u && w < 0.0 {
-				return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
-			}
-			if !reached[v] {
-				return 1
-			}
-			v_idx := node_to_idx[v]
-			if v_idx < 0 {
-				return 1
-			}
-			if !in_q[v_idx] && u == parent[v] && w == parent_w[v] {
-				continue
-			}
-			mut need_exact := in_q[u_idx] || in_q[v_idx]
-			if !need_exact {
-				if math.abs(dist[u]) > 1e307 || math.abs(w) > 1e307 || err_bnd[u] < 0.0
-					|| err_bnd[v] < 0.0 {
-					need_exact = true
-				} else {
-					nd := dist[u] + w
-					if !math.is_finite(nd) || nd < dist[v] {
-						need_exact = true
-					} else {
-						vv := nd - dist[u]
-						e_edge := (dist[u] - (nd - vv)) + (w - vv)
-						if !math.is_finite(e_edge) {
-							need_exact = true
-						} else {
-							tot_raw := err_bnd[u] + math.abs(e_edge) + err_bnd[v]
-							if tot_raw > 0.0 {
-								diff_f64 := nd - dist[v]
-								diff_round := 2.220446049250313e-16 * (math.abs(nd) +
-									math.abs(dist[v]))
-								tot_err := (tot_raw + diff_round) * (1.0 + 1e-12) + 5e-324
-								if !math.is_finite(diff_f64) || !math.is_finite(tot_err)
-									|| diff_f64 <= tot_err {
-									need_exact = true
-								}
-							}
-						}
-					}
-				}
-			}
-			if !need_exact {
-				continue
-			}
-			cl, ch := exp2_add_f64(ex_lo, u_idx * bf_lo_cap, ex_lo_len[u_idx], ex_hi,
-				u_idx * bf_hi_cap, ex_hi_len[u_idx], w, mut cand_lo, mut cand_hi, mut t_lo, mut
-				t_hi)!
-			v_lo_off := v_idx * bf_lo_cap
-			v_hi_off := v_idx * bf_hi_cap
-			cmp_res := exp2_cmp(cand_lo, cl, cand_hi, ch, ex_lo, v_lo_off, ex_lo_len[v_idx],
-				ex_hi, v_hi_off, ex_hi_len[v_idx], mut s_lo, mut s_hi, mut t_lo, mut t_hi)!
-			if cmp_res < 0 {
-				unsafe {
-					*relaxed = *relaxed + 1
-				}
-				check_relax_limit(unsafe { *relaxed }, lim)!
-				for i := 0; i < cl; i++ {
-					ex_lo[v_lo_off + i] = cand_lo[i]
-				}
-				for i := 0; i < ch; i++ {
-					ex_hi[v_hi_off + i] = cand_hi[i]
-				}
-				ex_lo_len[v_idx] = cl
-				ex_hi_len[v_idx] = ch
-				parent[v] = u
-				if !in_q[v_idx] {
-					in_q[v_idx] = true
-					q[q_tail] = v_idx
-					q_tail++
-					if q_tail == r_n {
-						q_tail = 0
-					}
-					q_len++
-				}
-			}
-		}
+	seed_status, q_tail, q_len := g.bf_seed_exact_repair(ctx, reached, dist, err_bnd, mut parent, parent_w, mut scratch, mut relaxed, lim)!
+	if seed_status != 0 {
+		return 1
 	}
-	// Warm-started FIFO SPFA repair: relax only subgraphs whose exact distance improved.
-	for round := 0; round < r_n && q_len > 0; round++ {
-		check_ctx(ctx)!
-		round_sz := q_len
-		for _ in 0 .. round_sz {
-			ui := q[q_head]
-			q_head++
-			if q_head == r_n {
-				q_head = 0
-			}
-			q_len--
-			in_q[ui] = false
-			u := order[ui]
-			start := g.offsets.at(u)!
-			end := g.offsets.at(u + 1)!
-			u_lo_off := ui * bf_lo_cap
-			u_hi_off := ui * bf_hi_cap
-			for e := start; e < end; e++ {
-				unsafe {
-					*relaxed = *relaxed + 1
-				}
-				check_relax_limit(unsafe { *relaxed }, lim)!
-				v := g.neighbors.at(e)!
-				w := g.weights.at(e)!
-				if !math.is_finite(w) {
-					return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
-				}
-				if v == u && w < 0.0 {
-					return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
-				}
-				vs := node_to_idx[v]
-				if vs < 0 {
-					return 1
-				}
-				cl, ch := exp2_add_f64(ex_lo, u_lo_off, ex_lo_len[ui], ex_hi, u_hi_off,
-					ex_hi_len[ui], w, mut cand_lo, mut cand_hi, mut t_lo, mut t_hi)!
-				v_lo_off := vs * bf_lo_cap
-				v_hi_off := vs * bf_hi_cap
-				cmp_res := exp2_cmp(cand_lo, cl, cand_hi, ch, ex_lo, v_lo_off, ex_lo_len[vs],
-					ex_hi, v_hi_off, ex_hi_len[vs], mut s_lo, mut s_hi, mut t_lo, mut t_hi)!
-				if cmp_res < 0 {
-					for i := 0; i < cl; i++ {
-						ex_lo[v_lo_off + i] = cand_lo[i]
-					}
-					for i := 0; i < ch; i++ {
-						ex_hi[v_hi_off + i] = cand_hi[i]
-					}
-					ex_lo_len[vs] = cl
-					ex_hi_len[vs] = ch
-					parent[v] = u
-					if !in_q[vs] {
-						in_q[vs] = true
-						q[q_tail] = vs
-						q_tail++
-						if q_tail == r_n {
-							q_tail = 0
-						}
-						q_len++
-					}
-				}
-			}
-		}
-	}
-	if q_len > 0 {
-		return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
+	repair_status := g.bf_repair_exact_tree(ctx, order, mut parent, mut scratch, q_tail, q_len, mut relaxed, lim)!
+	if repair_status != 0 {
+		return 1
 	}
 	if reached[t] {
-		t_idx := node_to_idx[t]
+		t_idx := scratch.node_to_idx[t]
 		if t_idx < 0 {
 			return 1
 		}
-		dt := exp2_to_f64(ex_lo, t_idx * bf_lo_cap, ex_lo_len[t_idx], ex_hi, t_idx * bf_hi_cap,
-			ex_hi_len[t_idx], mut t_lo, mut t_hi)!
+		dt := exp2_to_f64(scratch.ex_lo, t_idx * bf_lo_cap, scratch.ex_lo_len[t_idx], scratch.ex_hi, t_idx * bf_hi_cap,
+			scratch.ex_hi_len[t_idx], mut scratch.t_lo, mut scratch.t_hi)!
 		if !math.is_finite(dt) {
 			return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
 		}
@@ -1687,134 +1347,19 @@ fn (g &CsrGraph) bf_certify_tree_optimality(ctx &bctx.Context, s int, t int, rea
 			err_bnd.free()
 		}
 	}
-	mut has_ambiguous := false
-	state[s] = 2
-	order << s
-	err_bnd[s] = 0.0
-	for v := 0; v < n; v++ {
-		if !reached[v] || state[v] == 2 {
-			continue
-		}
-		mut cur := v
-		for state[cur] == 0 {
-			state[cur] = 1
-			stack << cur
-			p := parent[cur]
-			if p < 0 || p >= n || !reached[p] {
-				return 1
-			}
-			cur = p
-		}
-		if state[cur] == 1 {
+	tree_status, ambiguous_tree := bf_bound_tree(s, reached, dist, parent, parent_w,
+		mut state, mut order, mut stack, mut err_bnd)!
+	if tree_status != 0 {
+		return 1
+	}
+	mut has_ambiguous := ambiguous_tree
+	if !has_ambiguous {
+		edge_status, ambiguous_edge := g.bf_check_tree_edge_bounds(ctx, reached, dist,
+			parent, parent_w, err_bnd)!
+		if edge_status != 0 {
 			return 1
 		}
-		for stack.len > 0 {
-			node := stack[stack.len - 1]
-			stack.delete_last()
-			state[node] = 2
-			order << node
-			p := parent[node]
-			w := parent_w[node]
-			if !math.is_finite(w) {
-				return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
-			}
-			if !math.is_finite(dist[p]) || !math.is_finite(dist[node]) {
-				return 1
-			}
-			if err_bnd[p] < 0.0 || math.abs(dist[p]) > 1e307 || math.abs(w) > 1e307 {
-				err_bnd[node] = -1.0
-				has_ambiguous = true
-				continue
-			}
-			nd := dist[p] + w
-			if !math.is_finite(nd) {
-				err_bnd[node] = -1.0
-				has_ambiguous = true
-				continue
-			}
-			vv := nd - dist[p]
-			e_sum := (dist[p] - (nd - vv)) + (w - vv)
-			if !math.is_finite(e_sum) {
-				err_bnd[node] = -1.0
-				has_ambiguous = true
-				continue
-			}
-			d_diff := dist[node] - nd
-			v2 := d_diff - dist[node]
-			e_diff := (dist[node] - (d_diff - v2)) + (-nd - v2)
-			if !math.is_finite(d_diff) || !math.is_finite(e_diff) {
-				err_bnd[node] = -1.0
-				has_ambiguous = true
-				continue
-			}
-			mut raw := err_bnd[p] + math.abs(e_sum) + math.abs(d_diff) + math.abs(e_diff)
-			if raw > 0.0 {
-				raw = raw * (1.0 + 1e-12) + 5e-324
-			}
-			if !math.is_finite(raw) {
-				err_bnd[node] = -1.0
-				has_ambiguous = true
-				continue
-			}
-			err_bnd[node] = raw
-		}
-	}
-	if !has_ambiguous {
-		for u := 0; u < n; u++ {
-			if !reached[u] {
-				continue
-			}
-			if (u & 1023) == 0 {
-				check_ctx(ctx)!
-			}
-			start := g.offsets.at(u)!
-			end := g.offsets.at(u + 1)!
-			for e := start; e < end; e++ {
-				v := g.neighbors.at(e)!
-				w := g.weights.at(e)!
-				if !math.is_finite(w) {
-					return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
-				}
-				if v == u && w < 0.0 {
-					return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
-				}
-				if !reached[v] {
-					return 1
-				}
-				if u == parent[v] && w == parent_w[v] {
-					continue
-				}
-				if math.abs(dist[u]) > 1e307 || math.abs(w) > 1e307 {
-					has_ambiguous = true
-					break
-				}
-				nd := dist[u] + w
-				if !math.is_finite(nd) || nd < dist[v] {
-					has_ambiguous = true
-					break
-				}
-				vv := nd - dist[u]
-				e_edge := (dist[u] - (nd - vv)) + (w - vv)
-				if !math.is_finite(e_edge) {
-					has_ambiguous = true
-					break
-				}
-				tot_raw := err_bnd[u] + math.abs(e_edge) + err_bnd[v]
-				if tot_raw == 0.0 {
-					continue
-				}
-				diff_f64 := nd - dist[v]
-				diff_round := 2.220446049250313e-16 * (math.abs(nd) + math.abs(dist[v]))
-				tot_err := (tot_raw + diff_round) * (1.0 + 1e-12) + 5e-324
-				if !math.is_finite(diff_f64) || !math.is_finite(tot_err) || diff_f64 <= tot_err {
-					has_ambiguous = true
-					break
-				}
-			}
-			if has_ambiguous {
-				break
-			}
-		}
+		has_ambiguous = ambiguous_edge
 	}
 	if has_ambiguous {
 		return g.bf_certify_exact_tree_edges(ctx, t, reached, dist, err_bnd, mut parent, parent_w,
@@ -1884,514 +1429,16 @@ pub fn (g &CsrGraph) shortest_path(ctx &bctx.Context, source NodeId, target Node
 
 	match cfg.algorithm {
 		.bfs_unweighted {
-			mut fr := new_frontier(g.n_nodes, g.n_nodes)!
-			mut dist := []int{len: g.n_nodes, init: -1}
-			mut parent := []int{len: g.n_nodes, init: -1}
-			dist[s] = 0
-			fr.push(s) or {
-				fr.destroy()
-				unsafe {
-					dist.free()
-					parent.free()
-				}
-				return err
-			}
-			mut relaxed := u64(0)
-			for {
-				u := fr.pop() or { break }
-				check_ctx(ctx) or {
-					fr.destroy()
-					unsafe {
-						dist.free()
-						parent.free()
-					}
-					return err
-				}
-				if u == t {
-					break
-				}
-				if g.has_arc_bufs {
-					start := g.offsets.at(u) or {
-						fr.destroy()
-						unsafe {
-							dist.free()
-							parent.free()
-						}
-						return err
-					}
-					end := g.offsets.at(u + 1) or {
-						fr.destroy()
-						unsafe {
-							dist.free()
-							parent.free()
-						}
-						return err
-					}
-					for e := start; e < end; e++ {
-						relaxed++
-						check_relax_limit(relaxed, cfg.max_relaxations) or {
-							fr.destroy()
-							unsafe {
-								dist.free()
-								parent.free()
-							}
-							return err
-						}
-						v := g.neighbors.at(e) or {
-							fr.destroy()
-							unsafe {
-								dist.free()
-								parent.free()
-							}
-							return err
-						}
-						if dist[v] == -1 {
-							dist[v] = dist[u] + 1
-							parent[v] = u
-							fr.push(v) or {
-								fr.destroy()
-								unsafe {
-									dist.free()
-									parent.free()
-								}
-								return err
-							}
-						}
-					}
-				}
-			}
-			fr.destroy()
-			dt := dist[t]
-			unsafe { dist.free() }
-			if dt == -1 {
-				unsafe { parent.free() }
-				return build_unreachable_path(g, .bfs_unweighted, relaxed)
-			}
-			res := build_reachable_path(g, .bfs_unweighted, s, t, parent, f64(dt), relaxed) or {
-				unsafe { parent.free() }
-				return err
-			}
-			unsafe { parent.free() }
-			return res
+			return g.shortest_path_bfs_unweighted(ctx, s, t, cfg)
 		}
 		.dijkstra {
-			if g.has_neg {
-				return errors.new_literal(err_negative_weight, .invalid_input, 'dijkstra rejects negative edge weights')
-			}
-			mut dist := []f64{len: g.n_nodes, init: math.inf(1)}
-			mut parent := []int{len: g.n_nodes, init: -1}
-			mut heap := []DijkstraItem{cap: g.n_arcs + 1}
-			dist[s] = 0.0
-			heap_push(mut heap, DijkstraItem{ dist: 0.0, node: s })
-			mut relaxed := u64(0)
-			for heap.len > 0 {
-				cur := heap_pop(mut heap)
-				check_ctx(ctx) or {
-					unsafe {
-						dist.free()
-						parent.free()
-						heap.free()
-					}
-					return err
-				}
-				if cur.dist > dist[cur.node] {
-					continue
-				}
-				if cur.node == t {
-					break
-				}
-				if g.has_arc_bufs {
-					start := g.offsets.at(cur.node) or {
-						unsafe {
-							dist.free()
-							parent.free()
-							heap.free()
-						}
-						return err
-					}
-					end := g.offsets.at(cur.node + 1) or {
-						unsafe {
-							dist.free()
-							parent.free()
-							heap.free()
-						}
-						return err
-					}
-					for e := start; e < end; e++ {
-						relaxed++
-						check_relax_limit(relaxed, cfg.max_relaxations) or {
-							unsafe {
-								dist.free()
-								parent.free()
-								heap.free()
-							}
-							return err
-						}
-						v := g.neighbors.at(e) or {
-							unsafe {
-								dist.free()
-								parent.free()
-								heap.free()
-							}
-							return err
-						}
-						w := g.weights.at(e) or {
-							unsafe {
-								dist.free()
-								parent.free()
-								heap.free()
-							}
-							return err
-						}
-						nd := cur.dist + w
-						if !math.is_finite(nd) {
-							unsafe {
-								dist.free()
-								parent.free()
-								heap.free()
-							}
-							return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
-						}
-						if nd < dist[v] {
-							dist[v] = nd
-							parent[v] = cur.node
-							heap_push(mut heap, DijkstraItem{ dist: nd, node: v })
-						}
-					}
-				}
-			}
-			unsafe { heap.free() }
-			dt := dist[t]
-			unsafe { dist.free() }
-			if math.is_inf(dt, 1) {
-				unsafe { parent.free() }
-				return build_unreachable_path(g, .dijkstra, relaxed)
-			}
-			res := build_reachable_path(g, .dijkstra, s, t, parent, dt, relaxed) or {
-				unsafe { parent.free() }
-				return err
-			}
-			unsafe { parent.free() }
-			return res
+			return g.shortest_path_dijkstra(ctx, s, t, cfg)
 		}
 		.bellman_ford {
-			mut dist := []f64{len: g.n_nodes, init: math.inf(1)}
-			mut parent_w := []f64{len: g.n_nodes, init: 0.0}
-			mut reached := []bool{len: g.n_nodes, init: false}
-			mut parent := []int{len: g.n_nodes, init: -1}
-			dist[s] = 0.0
-			reached[s] = true
-			mut relaxed := u64(0)
-			mut last_updated := false
-			mut primary_overflow := false
-			for pass := 0; pass < g.n_nodes - 1; pass++ {
-				check_ctx(ctx) or {
-					unsafe {
-						dist.free()
-						parent_w.free()
-						reached.free()
-						parent.free()
-					}
-					return err
-				}
-				last_updated = false
-				if g.has_arc_bufs {
-					for u := 0; u < g.n_nodes; u++ {
-						if !reached[u] {
-							continue
-						}
-						start := g.offsets.at(u) or {
-							unsafe {
-								dist.free()
-								parent_w.free()
-								reached.free()
-								parent.free()
-							}
-							return err
-						}
-						end := g.offsets.at(u + 1) or {
-							unsafe {
-								dist.free()
-								parent_w.free()
-								reached.free()
-								parent.free()
-							}
-							return err
-						}
-						for e := start; e < end; e++ {
-							relaxed++
-							check_relax_limit(relaxed, cfg.max_relaxations) or {
-								unsafe {
-									dist.free()
-									parent_w.free()
-									reached.free()
-									parent.free()
-								}
-								return err
-							}
-							v := g.neighbors.at(e) or {
-								unsafe {
-									dist.free()
-									parent_w.free()
-									reached.free()
-									parent.free()
-								}
-								return err
-							}
-							w := g.weights.at(e) or {
-								unsafe {
-									dist.free()
-									parent_w.free()
-									reached.free()
-									parent.free()
-								}
-								return err
-							}
-							if !math.is_finite(w) {
-								unsafe {
-									dist.free()
-									parent_w.free()
-									reached.free()
-									parent.free()
-								}
-								return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
-							}
-							nd := dist[u] + w
-							if !math.is_finite(nd) {
-								primary_overflow = true
-								break
-							}
-							if !reached[v] || nd < dist[v] {
-								dist[v] = nd
-								parent_w[v] = w
-								reached[v] = true
-								parent[v] = u
-								last_updated = true
-							}
-						}
-						if primary_overflow {
-							break
-						}
-					}
-				}
-				if primary_overflow || !last_updated {
-					break
-				}
-			}
-			mut need_fallback := primary_overflow
-			mut exact_dt := dist[t]
-			if g.has_arc_bufs {
-				if primary_overflow {
-					g.mark_reachable_bfs(ctx, s, mut reached) or {
-						unsafe {
-							dist.free()
-							parent_w.free()
-							reached.free()
-							parent.free()
-						}
-						return err
-					}
-				} else {
-					check_ctx(ctx) or {
-						unsafe {
-							dist.free()
-							parent_w.free()
-							reached.free()
-							parent.free()
-						}
-						return err
-					}
-					cert := g.bf_certify_tree_optimality(ctx, s, t, reached, dist, mut parent,
-						parent_w, mut &exact_dt, mut &relaxed, cfg.max_relaxations) or {
-						unsafe {
-							dist.free()
-							parent_w.free()
-							reached.free()
-							parent.free()
-						}
-						return err
-					}
-					if cert != 0 {
-						need_fallback = true
-					}
-				}
-				if need_fallback {
-					g.check_reachable_negative_cycle(ctx, reached, mut &relaxed, cfg.max_relaxations) or {
-						unsafe {
-							dist.free()
-							parent_w.free()
-							reached.free()
-							parent.free()
-						}
-						return err
-					}
-				}
-			}
-			rt := reached[t]
-			unsafe {
-				dist.free()
-				parent_w.free()
-			}
-			if !rt {
-				unsafe {
-					reached.free()
-					parent.free()
-				}
-				return build_unreachable_path(g, .bellman_ford, relaxed)
-			}
-			if need_fallback {
-				exact_res := g.bellman_ford_exact_fallback(ctx, s, t, reached, mut &relaxed,
-					cfg.max_relaxations) or {
-					unsafe {
-						reached.free()
-						parent.free()
-					}
-					return err
-				}
-				unsafe {
-					reached.free()
-					parent.free()
-				}
-				return exact_res
-			}
-			if res := build_reachable_path(g, .bellman_ford, s, t, parent, exact_dt, relaxed) {
-				unsafe {
-					reached.free()
-					parent.free()
-				}
-				return res
-			} else {
-				err_code := errors.code_of(err)
-				if err_code == err_unreachable && g.has_neg {
-					errors.destroy_error(err)
-					exact_res := g.bellman_ford_exact_fallback(ctx, s, t, reached, mut &relaxed,
-						cfg.max_relaxations) or {
-						unsafe {
-							reached.free()
-							parent.free()
-						}
-						return err
-					}
-					unsafe {
-						reached.free()
-						parent.free()
-					}
-					return exact_res
-				}
-				unsafe {
-					reached.free()
-					parent.free()
-				}
-				return err
-			}
+			return g.shortest_path_bellman_ford(ctx, s, t, cfg)
 		}
 		.dag_dp {
-			if g.dir != .directed {
-				return errors.new_literal(err_directed_required, .invalid_input, 'dag_dp requires a directed graph')
-			}
-			order := kahn_order(g, ctx)!
-			mut dist := []f64{len: g.n_nodes, init: math.inf(1)}
-			mut reached := []bool{len: g.n_nodes, init: false}
-			mut parent := []int{len: g.n_nodes, init: -1}
-			dist[s] = 0.0
-			reached[s] = true
-			mut relaxed := u64(0)
-			for u in order {
-				check_ctx(ctx) or {
-					unsafe {
-						order.free()
-						dist.free()
-						reached.free()
-						parent.free()
-					}
-					return err
-				}
-				if !reached[u] {
-					continue
-				}
-				if g.has_arc_bufs {
-					start := g.offsets.at(u) or {
-						unsafe {
-							order.free()
-							dist.free()
-							reached.free()
-							parent.free()
-						}
-						return err
-					}
-					end := g.offsets.at(u + 1) or {
-						unsafe {
-							order.free()
-							dist.free()
-							reached.free()
-							parent.free()
-						}
-						return err
-					}
-					for e := start; e < end; e++ {
-						relaxed++
-						check_relax_limit(relaxed, cfg.max_relaxations) or {
-							unsafe {
-								order.free()
-								dist.free()
-								reached.free()
-								parent.free()
-							}
-							return err
-						}
-						v := g.neighbors.at(e) or {
-							unsafe {
-								order.free()
-								dist.free()
-								reached.free()
-								parent.free()
-							}
-							return err
-						}
-						w := g.weights.at(e) or {
-							unsafe {
-								order.free()
-								dist.free()
-								reached.free()
-								parent.free()
-							}
-							return err
-						}
-						nd := dist[u] + w
-						if !math.is_finite(nd) {
-							unsafe {
-								order.free()
-								dist.free()
-								reached.free()
-								parent.free()
-							}
-							return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
-						}
-						if !reached[v] || nd < dist[v] {
-							dist[v] = nd
-							reached[v] = true
-							parent[v] = u
-						}
-					}
-				}
-			}
-			unsafe { order.free() }
-			rt := reached[t]
-			dt := dist[t]
-			unsafe {
-				dist.free()
-				reached.free()
-			}
-			if !rt {
-				unsafe { parent.free() }
-				return build_unreachable_path(g, .dag_dp, relaxed)
-			}
-			res := build_reachable_path(g, .dag_dp, s, t, parent, dt, relaxed) or {
-				unsafe { parent.free() }
-				return err
-			}
-			unsafe { parent.free() }
-			return res
+			return g.shortest_path_dag_dp(ctx, s, t, cfg)
 		}
 		.zero_one_bfs {
 			return g.shortest_path_zero_one_bfs(ctx, s, t, cfg)
@@ -2409,4 +1456,995 @@ pub fn (g &CsrGraph) shortest_path(ctx &bctx.Context, source NodeId, target Node
 			return errors.new_literal(err_invalid_policy, .invalid_input, 'unset shortest path algorithm')
 		}
 	}
+}
+
+fn (g &CsrGraph) shortest_path_bfs_unweighted(ctx &bctx.Context, s int, t int, cfg ShortestPathConfig) !Path {
+	mut fr := new_frontier(g.n_nodes, g.n_nodes)!
+	mut dist := []int{len: g.n_nodes, init: -1}
+	mut parent := []int{len: g.n_nodes, init: -1}
+	dist[s] = 0
+	fr.push(s) or {
+		fr.destroy()
+		unsafe {
+			dist.free()
+			parent.free()
+		}
+		return err
+	}
+	mut relaxed := u64(0)
+	for {
+		u := fr.pop() or { break }
+		check_ctx(ctx) or {
+			fr.destroy()
+			unsafe {
+				dist.free()
+				parent.free()
+			}
+			return err
+		}
+		if u == t {
+			break
+		}
+		if g.has_arc_bufs {
+			start := g.offsets.at(u) or {
+				fr.destroy()
+				unsafe {
+					dist.free()
+					parent.free()
+				}
+				return err
+			}
+			end := g.offsets.at(u + 1) or {
+				fr.destroy()
+				unsafe {
+					dist.free()
+					parent.free()
+				}
+				return err
+			}
+			for e := start; e < end; e++ {
+				relaxed++
+				check_relax_limit(relaxed, cfg.max_relaxations) or {
+					fr.destroy()
+					unsafe {
+						dist.free()
+						parent.free()
+					}
+					return err
+				}
+				v := g.neighbors.at(e) or {
+					fr.destroy()
+					unsafe {
+						dist.free()
+						parent.free()
+					}
+					return err
+				}
+				if dist[v] == -1 {
+					dist[v] = dist[u] + 1
+					parent[v] = u
+					fr.push(v) or {
+						fr.destroy()
+						unsafe {
+							dist.free()
+							parent.free()
+						}
+						return err
+					}
+				}
+			}
+		}
+	}
+	fr.destroy()
+	dt := dist[t]
+	unsafe { dist.free() }
+	if dt == -1 {
+		unsafe { parent.free() }
+		return build_unreachable_path(g, .bfs_unweighted, relaxed)
+	}
+	res := build_reachable_path(g, .bfs_unweighted, s, t, parent, f64(dt), relaxed) or {
+		unsafe { parent.free() }
+		return err
+	}
+	unsafe { parent.free() }
+	return res
+}
+
+fn (g &CsrGraph) shortest_path_dijkstra(ctx &bctx.Context, s int, t int, cfg ShortestPathConfig) !Path {
+	if g.has_neg {
+		return errors.new_literal(err_negative_weight, .invalid_input, 'dijkstra rejects negative edge weights')
+	}
+	mut dist := []f64{len: g.n_nodes, init: math.inf(1)}
+	mut parent := []int{len: g.n_nodes, init: -1}
+	mut heap := []DijkstraItem{cap: g.n_arcs + 1}
+	dist[s] = 0.0
+	heap_push(mut heap, DijkstraItem{ dist: 0.0, node: s })
+	mut relaxed := u64(0)
+	for heap.len > 0 {
+		cur := heap_pop(mut heap)
+		check_ctx(ctx) or {
+			unsafe {
+				dist.free()
+				parent.free()
+				heap.free()
+			}
+			return err
+		}
+		if cur.dist > dist[cur.node] {
+			continue
+		}
+		if cur.node == t {
+			break
+		}
+		if g.has_arc_bufs {
+			start := g.offsets.at(cur.node) or {
+				unsafe {
+					dist.free()
+					parent.free()
+					heap.free()
+				}
+				return err
+			}
+			end := g.offsets.at(cur.node + 1) or {
+				unsafe {
+					dist.free()
+					parent.free()
+					heap.free()
+				}
+				return err
+			}
+			for e := start; e < end; e++ {
+				relaxed++
+				check_relax_limit(relaxed, cfg.max_relaxations) or {
+					unsafe {
+						dist.free()
+						parent.free()
+						heap.free()
+					}
+					return err
+				}
+				v := g.neighbors.at(e) or {
+					unsafe {
+						dist.free()
+						parent.free()
+						heap.free()
+					}
+					return err
+				}
+				w := g.weights.at(e) or {
+					unsafe {
+						dist.free()
+						parent.free()
+						heap.free()
+					}
+					return err
+				}
+				nd := cur.dist + w
+				if !math.is_finite(nd) {
+					unsafe {
+						dist.free()
+						parent.free()
+						heap.free()
+					}
+					return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
+				}
+				if nd < dist[v] {
+					dist[v] = nd
+					parent[v] = cur.node
+					heap_push(mut heap, DijkstraItem{ dist: nd, node: v })
+				}
+			}
+		}
+	}
+	unsafe { heap.free() }
+	dt := dist[t]
+	unsafe { dist.free() }
+	if math.is_inf(dt, 1) {
+		unsafe { parent.free() }
+		return build_unreachable_path(g, .dijkstra, relaxed)
+	}
+	res := build_reachable_path(g, .dijkstra, s, t, parent, dt, relaxed) or {
+		unsafe { parent.free() }
+		return err
+	}
+	unsafe { parent.free() }
+	return res
+}
+
+fn (g &CsrGraph) shortest_path_dag_dp(ctx &bctx.Context, s int, t int, cfg ShortestPathConfig) !Path {
+	if g.dir != .directed {
+		return errors.new_literal(err_directed_required, .invalid_input, 'dag_dp requires a directed graph')
+	}
+	order := kahn_order(g, ctx)!
+	mut dist := []f64{len: g.n_nodes, init: math.inf(1)}
+	mut reached := []bool{len: g.n_nodes, init: false}
+	mut parent := []int{len: g.n_nodes, init: -1}
+	dist[s] = 0.0
+	reached[s] = true
+	mut relaxed := u64(0)
+	for u in order {
+		check_ctx(ctx) or {
+			unsafe {
+				order.free()
+				dist.free()
+				reached.free()
+				parent.free()
+			}
+			return err
+		}
+		if !reached[u] {
+			continue
+		}
+		if g.has_arc_bufs {
+			start := g.offsets.at(u) or {
+				unsafe {
+					order.free()
+					dist.free()
+					reached.free()
+					parent.free()
+				}
+				return err
+			}
+			end := g.offsets.at(u + 1) or {
+				unsafe {
+					order.free()
+					dist.free()
+					reached.free()
+					parent.free()
+				}
+				return err
+			}
+			for e := start; e < end; e++ {
+				relaxed++
+				check_relax_limit(relaxed, cfg.max_relaxations) or {
+					unsafe {
+						order.free()
+						dist.free()
+						reached.free()
+						parent.free()
+					}
+					return err
+				}
+				v := g.neighbors.at(e) or {
+					unsafe {
+						order.free()
+						dist.free()
+						reached.free()
+						parent.free()
+					}
+					return err
+				}
+				w := g.weights.at(e) or {
+					unsafe {
+						order.free()
+						dist.free()
+						reached.free()
+						parent.free()
+					}
+					return err
+				}
+				nd := dist[u] + w
+				if !math.is_finite(nd) {
+					unsafe {
+						order.free()
+						dist.free()
+						reached.free()
+						parent.free()
+					}
+					return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
+				}
+				if !reached[v] || nd < dist[v] {
+					dist[v] = nd
+					reached[v] = true
+					parent[v] = u
+				}
+			}
+		}
+	}
+	unsafe { order.free() }
+	rt := reached[t]
+	dt := dist[t]
+	unsafe {
+		dist.free()
+		reached.free()
+	}
+	if !rt {
+		unsafe { parent.free() }
+		return build_unreachable_path(g, .dag_dp, relaxed)
+	}
+	res := build_reachable_path(g, .dag_dp, s, t, parent, dt, relaxed) or {
+		unsafe { parent.free() }
+		return err
+	}
+	unsafe { parent.free() }
+	return res
+}
+
+fn (g &CsrGraph) bf_relax_primary(ctx &bctx.Context, cfg ShortestPathConfig, mut dist []f64, mut parent_w []f64, mut reached []bool, mut parent []int) !(bool, u64) {
+	mut relaxed := u64(0)
+	mut last_updated := false
+	mut primary_overflow := false
+	for pass := 0; pass < g.n_nodes - 1; pass++ {
+		check_ctx(ctx)!
+		last_updated = false
+		if g.has_arc_bufs {
+			for u := 0; u < g.n_nodes; u++ {
+				if !reached[u] {
+					continue
+				}
+				start := g.offsets.at(u)!
+				end := g.offsets.at(u + 1)!
+				for e := start; e < end; e++ {
+					relaxed++
+					check_relax_limit(relaxed, cfg.max_relaxations)!
+					v := g.neighbors.at(e)!
+					w := g.weights.at(e)!
+					if !math.is_finite(w) {
+						return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
+					}
+					nd := dist[u] + w
+					if !math.is_finite(nd) {
+						primary_overflow = true
+						break
+					}
+					if !reached[v] || nd < dist[v] {
+						dist[v] = nd
+						parent_w[v] = w
+						reached[v] = true
+						parent[v] = u
+						last_updated = true
+					}
+				}
+				if primary_overflow {
+					break
+				}
+			}
+		}
+		if primary_overflow || !last_updated {
+			break
+		}
+	}
+	return primary_overflow, relaxed
+}
+
+fn (g &CsrGraph) bf_certify_primary(ctx &bctx.Context, s int, t int, cfg ShortestPathConfig, primary_overflow bool, dist []f64, parent_w []f64, mut reached []bool, mut parent []int, mut relaxed &u64) !(bool, f64) {
+	mut need_fallback := primary_overflow
+	mut exact_dt := dist[t]
+	if g.has_arc_bufs {
+		if primary_overflow {
+			g.mark_reachable_bfs(ctx, s, mut reached)!
+		} else {
+			check_ctx(ctx)!
+			cert := g.bf_certify_tree_optimality(ctx, s, t, reached, dist, mut parent,
+				parent_w, mut &exact_dt, mut relaxed, cfg.max_relaxations)!
+			if cert != 0 {
+				need_fallback = true
+			}
+		}
+		if need_fallback {
+			g.check_reachable_negative_cycle(ctx, reached, mut relaxed, cfg.max_relaxations)!
+		}
+	}
+	return need_fallback, exact_dt
+}
+
+fn (g &CsrGraph) shortest_path_bellman_ford(ctx &bctx.Context, s int, t int, cfg ShortestPathConfig) !Path {
+	mut dist := []f64{len: g.n_nodes, init: math.inf(1)}
+	mut parent_w := []f64{len: g.n_nodes, init: 0.0}
+	mut reached := []bool{len: g.n_nodes, init: false}
+	mut parent := []int{len: g.n_nodes, init: -1}
+	dist[s] = 0.0
+	reached[s] = true
+	primary_overflow, primary_relaxed := g.bf_relax_primary(ctx, cfg, mut dist, mut parent_w, mut reached, mut parent) or {
+		unsafe {
+			dist.free()
+			parent_w.free()
+			reached.free()
+			parent.free()
+		}
+		return err
+	}
+	mut relaxed := primary_relaxed
+	need_fallback, exact_dt := g.bf_certify_primary(ctx, s, t, cfg, primary_overflow, dist, parent_w, mut reached, mut parent, mut &relaxed) or {
+		unsafe {
+			dist.free()
+			parent_w.free()
+			reached.free()
+			parent.free()
+		}
+		return err
+	}
+	rt := reached[t]
+	unsafe {
+		dist.free()
+		parent_w.free()
+	}
+	if !rt {
+		unsafe {
+			reached.free()
+			parent.free()
+		}
+		return build_unreachable_path(g, .bellman_ford, relaxed)
+	}
+	if need_fallback {
+		exact_res := g.bellman_ford_exact_fallback(ctx, s, t, reached, mut &relaxed,
+			cfg.max_relaxations) or {
+			unsafe {
+				reached.free()
+				parent.free()
+			}
+			return err
+		}
+		unsafe {
+			reached.free()
+			parent.free()
+		}
+		return exact_res
+	}
+	if res := build_reachable_path(g, .bellman_ford, s, t, parent, exact_dt, relaxed) {
+		unsafe {
+			reached.free()
+			parent.free()
+		}
+		return res
+	} else {
+		err_code := errors.code_of(err)
+		if err_code == err_unreachable && g.has_neg {
+			errors.destroy_error(err)
+			exact_res := g.bellman_ford_exact_fallback(ctx, s, t, reached, mut &relaxed,
+				cfg.max_relaxations) or {
+				unsafe {
+					reached.free()
+					parent.free()
+				}
+				return err
+			}
+			unsafe {
+				reached.free()
+				parent.free()
+			}
+			return exact_res
+		}
+		unsafe {
+			reached.free()
+			parent.free()
+		}
+		return err
+	}
+}
+
+fn (g &CsrGraph) bf_partition_reachable(ctx &bctx.Context, reached []bool, mut dfn []int, mut low []int, mut on_stack []bool, mut tarjan_stack []int, mut call_stack []TarjanFrame, mut comp_id []int, mut comp_size []int, mut comp_has_neg []bool) !int {
+	n := g.n_nodes
+	mut timer := 0
+	mut n_comps := 0
+	for root := 0; root < n; root++ {
+		if !reached[root] || dfn[root] != -1 {
+			continue
+		}
+		check_ctx(ctx)!
+		dfn[root] = timer
+		low[root] = timer
+		timer++
+		on_stack[root] = true
+		tarjan_stack << root
+		rs := g.offsets.at(root)!
+		re := g.offsets.at(root + 1)!
+		call_stack << TarjanFrame{
+			u:        root
+			edge_idx: rs
+			end_idx:  re
+		}
+		for call_stack.len > 0 {
+			check_ctx(ctx)!
+			top_idx := call_stack.len - 1
+			u := call_stack[top_idx].u
+			e_idx := call_stack[top_idx].edge_idx
+			e_end := call_stack[top_idx].end_idx
+			if e_idx < e_end {
+				call_stack[top_idx].edge_idx = e_idx + 1
+				v := g.neighbors.at(e_idx)!
+				if !reached[v] {
+					continue
+				}
+				if dfn[v] == -1 {
+					dfn[v] = timer
+					low[v] = timer
+					timer++
+					on_stack[v] = true
+					tarjan_stack << v
+					vs := g.offsets.at(v)!
+					ve := g.offsets.at(v + 1)!
+					call_stack << TarjanFrame{
+						u:        v
+						edge_idx: vs
+						end_idx:  ve
+					}
+				} else if on_stack[v] && dfn[v] < low[u] {
+					low[u] = dfn[v]
+				}
+			} else {
+				call_stack.delete_last()
+				if call_stack.len > 0 {
+					p := call_stack[call_stack.len - 1].u
+					if low[u] < low[p] {
+						low[p] = low[u]
+					}
+				}
+				if low[u] == dfn[u] {
+					cid := n_comps
+					n_comps++
+					mut sz := 0
+					for {
+						w := tarjan_stack[tarjan_stack.len - 1]
+						tarjan_stack.delete_last()
+						on_stack[w] = false
+						comp_id[w] = cid
+						sz++
+						if w == u {
+							break
+						}
+					}
+					comp_size << sz
+					comp_has_neg << false
+				}
+			}
+		}
+	}
+	return n_comps
+}
+
+fn (g &CsrGraph) bf_flag_negative_components(reached []bool, comp_id []int, comp_size []int, mut comp_has_neg []bool) !int {
+	n := g.n_nodes
+	// Reject reachable negative self-loops immediately and flag non-trivial SCCs with negative intra-SCC edges.
+	mut max_neg_scc := 0
+	for u := 0; u < n; u++ {
+		if !reached[u] {
+			continue
+		}
+		cid := comp_id[u]
+		start := g.offsets.at(u)!
+		end := g.offsets.at(u + 1)!
+		for e := start; e < end; e++ {
+			v := g.neighbors.at(e)!
+			w := g.weights.at(e)!
+			if v == u && w < 0.0 {
+				return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
+			}
+			if comp_id[v] == cid && comp_size[cid] >= 2 && w < 0.0 {
+				comp_has_neg[cid] = true
+				if comp_size[cid] > max_neg_scc {
+					max_neg_scc = comp_size[cid]
+				}
+			}
+		}
+	}
+	return max_neg_scc
+}
+
+fn (g &CsrGraph) bf_check_negative_components(ctx &bctx.Context, comp_id []int, comp_size []int, comp_has_neg []bool, n_comps int, max_neg_scc int, mut relaxed &u64, lim resources.Limit) ! {
+	n := g.n_nodes
+	// Size exact two-tier expansion workspace strictly to the largest flagged SCC (not n_nodes).
+	lo_cells := checked_exp2_cells(max_neg_scc, bf_lo_cap)!
+	hi_cells := checked_exp2_cells(max_neg_scc, bf_hi_cap)!
+	mut comp_off := []int{len: n_comps + 1, init: 0}
+	mut comp_cur := []int{len: n_comps, init: 0}
+	mut comp_nodes := []int{len: n, init: 0}
+	mut slot_of := []int{len: n, init: -1}
+	mut d_lo := []f64{len: lo_cells, init: 0.0}
+	mut d_hi := []f64{len: hi_cells, init: 0.0}
+	mut d_lo_len := []int{len: max_neg_scc, init: 0}
+	mut d_hi_len := []int{len: max_neg_scc, init: 0}
+	mut cand_lo := []f64{len: bf_lo_cap, init: 0.0}
+	mut cand_hi := []f64{len: bf_hi_cap, init: 0.0}
+	mut s_lo := []f64{len: bf_lo_cap, init: 0.0}
+	mut s_hi := []f64{len: bf_hi_cap, init: 0.0}
+	mut t_lo := []f64{len: bf_lo_cap, init: 0.0}
+	mut t_hi := []f64{len: bf_hi_cap, init: 0.0}
+	defer {
+		unsafe {
+			comp_off.free()
+			comp_cur.free()
+			comp_nodes.free()
+			slot_of.free()
+			d_lo.free()
+			d_hi.free()
+			d_lo_len.free()
+			d_hi_len.free()
+			cand_lo.free()
+			cand_hi.free()
+			s_lo.free()
+			s_hi.free()
+			t_lo.free()
+			t_hi.free()
+		}
+	}
+	for cid := 0; cid < n_comps; cid++ {
+		comp_off[cid + 1] = comp_off[cid] + comp_size[cid]
+		comp_cur[cid] = comp_off[cid]
+	}
+	for u := 0; u < n; u++ {
+		cid := comp_id[u]
+		if cid >= 0 {
+			pos := comp_cur[cid]
+			comp_nodes[pos] = u
+			comp_cur[cid] = pos + 1
+		}
+	}
+
+	for cid := 0; cid < n_comps; cid++ {
+		if !comp_has_neg[cid] {
+			continue
+		}
+		m_start := comp_off[cid]
+		m_end := comp_off[cid + 1]
+		m_len := m_end - m_start
+		for mi := 0; mi < m_len; mi++ {
+			slot_of[comp_nodes[m_start + mi]] = mi
+			d_lo_len[mi] = 0
+			d_hi_len[mi] = 0
+		}
+		for pass := 0; pass < m_len; pass++ {
+			check_ctx(ctx)!
+			mut updated := false
+			for mi := 0; mi < m_len; mi++ {
+				u := comp_nodes[m_start + mi]
+				start := g.offsets.at(u)!
+				end := g.offsets.at(u + 1)!
+				u_lo_off := mi * bf_lo_cap
+				u_hi_off := mi * bf_hi_cap
+				for e := start; e < end; e++ {
+					v := g.neighbors.at(e)!
+					if comp_id[v] != cid {
+						continue
+					}
+					unsafe {
+						*relaxed = *relaxed + 1
+					}
+					check_relax_limit(unsafe { *relaxed }, lim)!
+					w := g.weights.at(e)!
+					cl, ch := exp2_add_f64(d_lo, u_lo_off, d_lo_len[mi], d_hi, u_hi_off,
+						d_hi_len[mi], w, mut cand_lo, mut cand_hi, mut t_lo, mut t_hi)!
+					vs := slot_of[v]
+					v_lo_off := vs * bf_lo_cap
+					v_hi_off := vs * bf_hi_cap
+					cmp_res := exp2_cmp(cand_lo, cl, cand_hi, ch, d_lo, v_lo_off, d_lo_len[vs],
+						d_hi, v_hi_off, d_hi_len[vs], mut s_lo, mut s_hi, mut t_lo, mut t_hi)!
+					if cmp_res < 0 {
+						if pass == m_len - 1 {
+							return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
+						}
+						for i := 0; i < cl; i++ {
+							d_lo[v_lo_off + i] = cand_lo[i]
+						}
+						for i := 0; i < ch; i++ {
+							d_hi[v_hi_off + i] = cand_hi[i]
+						}
+						d_lo_len[vs] = cl
+						d_hi_len[vs] = ch
+						updated = true
+					}
+				}
+			}
+			if !updated {
+				break
+			}
+		}
+	}
+}
+
+fn (g &CsrGraph) bf_seed_exact_repair(ctx &bctx.Context, reached []bool, dist []f64, err_bnd []f64, mut parent []int, parent_w []f64, mut scratch BfExactTreeWorkspace, mut relaxed &u64, lim resources.Limit) !(int, int, int) {
+	r_n := scratch.ex_lo_len.len
+	mut q_tail := 0
+	mut q_len := 0
+	for u := 0; u < g.n_nodes; u++ {
+		if !reached[u] {
+			continue
+		}
+		if (u & 1023) == 0 {
+			check_ctx(ctx)!
+		}
+		u_idx := scratch.node_to_idx[u]
+		if u_idx < 0 {
+			return 1, q_tail, q_len
+		}
+		start := g.offsets.at(u)!
+		end := g.offsets.at(u + 1)!
+		for e := start; e < end; e++ {
+			v := g.neighbors.at(e)!
+			w := g.weights.at(e)!
+			if !math.is_finite(w) {
+				return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
+			}
+			if v == u && w < 0.0 {
+				return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
+			}
+			if !reached[v] {
+				return 1, q_tail, q_len
+			}
+			v_idx := scratch.node_to_idx[v]
+			if v_idx < 0 {
+				return 1, q_tail, q_len
+			}
+			if !scratch.in_q[v_idx] && u == parent[v] && w == parent_w[v] {
+				continue
+			}
+			mut need_exact := scratch.in_q[u_idx] || scratch.in_q[v_idx]
+			if !need_exact {
+				if math.abs(dist[u]) > 1e307 || math.abs(w) > 1e307 || err_bnd[u] < 0.0
+					|| err_bnd[v] < 0.0 {
+					need_exact = true
+				} else {
+					nd := dist[u] + w
+					if !math.is_finite(nd) || nd < dist[v] {
+						need_exact = true
+					} else {
+						vv := nd - dist[u]
+						e_edge := (dist[u] - (nd - vv)) + (w - vv)
+						if !math.is_finite(e_edge) {
+							need_exact = true
+						} else {
+							tot_raw := err_bnd[u] + math.abs(e_edge) + err_bnd[v]
+							if tot_raw > 0.0 {
+								diff_f64 := nd - dist[v]
+								diff_round := 2.220446049250313e-16 * (math.abs(nd) +
+									math.abs(dist[v]))
+								tot_err := (tot_raw + diff_round) * (1.0 + 1e-12) + 5e-324
+								if !math.is_finite(diff_f64) || !math.is_finite(tot_err)
+									|| diff_f64 <= tot_err {
+									need_exact = true
+								}
+							}
+						}
+					}
+				}
+			}
+			if !need_exact {
+				continue
+			}
+			cl, ch := exp2_add_f64(scratch.ex_lo, u_idx * bf_lo_cap, scratch.ex_lo_len[u_idx], scratch.ex_hi,
+				u_idx * bf_hi_cap, scratch.ex_hi_len[u_idx], w, mut scratch.cand_lo, mut scratch.cand_hi, mut scratch.t_lo, mut
+				scratch.t_hi)!
+			v_lo_off := v_idx * bf_lo_cap
+			v_hi_off := v_idx * bf_hi_cap
+			cmp_res := exp2_cmp(scratch.cand_lo, cl, scratch.cand_hi, ch, scratch.ex_lo, v_lo_off, scratch.ex_lo_len[v_idx],
+				scratch.ex_hi, v_hi_off, scratch.ex_hi_len[v_idx], mut scratch.s_lo, mut scratch.s_hi, mut scratch.t_lo, mut scratch.t_hi)!
+			if cmp_res < 0 {
+				unsafe {
+					*relaxed = *relaxed + 1
+				}
+				check_relax_limit(unsafe { *relaxed }, lim)!
+				for i := 0; i < cl; i++ {
+					scratch.ex_lo[v_lo_off + i] = scratch.cand_lo[i]
+				}
+				for i := 0; i < ch; i++ {
+					scratch.ex_hi[v_hi_off + i] = scratch.cand_hi[i]
+				}
+				scratch.ex_lo_len[v_idx] = cl
+				scratch.ex_hi_len[v_idx] = ch
+				parent[v] = u
+				if !scratch.in_q[v_idx] {
+					scratch.in_q[v_idx] = true
+					scratch.q[q_tail] = v_idx
+					q_tail++
+					if q_tail == r_n {
+						q_tail = 0
+					}
+					q_len++
+				}
+			}
+		}
+	}
+	return 0, q_tail, q_len
+}
+
+fn (g &CsrGraph) bf_repair_exact_tree(ctx &bctx.Context, order []int, mut parent []int, mut scratch BfExactTreeWorkspace, initial_tail int, initial_len int, mut relaxed &u64, lim resources.Limit) !int {
+	r_n := order.len
+	mut q_head := 0
+	mut q_tail := initial_tail
+	mut q_len := initial_len
+	// Warm-started FIFO SPFA repair: relax only subgraphs whose exact distance improved.
+	for round := 0; round < r_n && q_len > 0; round++ {
+		check_ctx(ctx)!
+		round_sz := q_len
+		for _ in 0 .. round_sz {
+			ui := scratch.q[q_head]
+			q_head++
+			if q_head == r_n {
+				q_head = 0
+			}
+			q_len--
+			scratch.in_q[ui] = false
+			u := order[ui]
+			start := g.offsets.at(u)!
+			end := g.offsets.at(u + 1)!
+			u_lo_off := ui * bf_lo_cap
+			u_hi_off := ui * bf_hi_cap
+			for e := start; e < end; e++ {
+				unsafe {
+					*relaxed = *relaxed + 1
+				}
+				check_relax_limit(unsafe { *relaxed }, lim)!
+				v := g.neighbors.at(e)!
+				w := g.weights.at(e)!
+				if !math.is_finite(w) {
+					return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
+				}
+				if v == u && w < 0.0 {
+					return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
+				}
+				vs := scratch.node_to_idx[v]
+				if vs < 0 {
+					return 1
+				}
+				cl, ch := exp2_add_f64(scratch.ex_lo, u_lo_off, scratch.ex_lo_len[ui], scratch.ex_hi, u_hi_off,
+					scratch.ex_hi_len[ui], w, mut scratch.cand_lo, mut scratch.cand_hi, mut scratch.t_lo, mut scratch.t_hi)!
+				v_lo_off := vs * bf_lo_cap
+				v_hi_off := vs * bf_hi_cap
+				cmp_res := exp2_cmp(scratch.cand_lo, cl, scratch.cand_hi, ch, scratch.ex_lo, v_lo_off, scratch.ex_lo_len[vs],
+					scratch.ex_hi, v_hi_off, scratch.ex_hi_len[vs], mut scratch.s_lo, mut scratch.s_hi, mut scratch.t_lo, mut scratch.t_hi)!
+				if cmp_res < 0 {
+					for i := 0; i < cl; i++ {
+						scratch.ex_lo[v_lo_off + i] = scratch.cand_lo[i]
+					}
+					for i := 0; i < ch; i++ {
+						scratch.ex_hi[v_hi_off + i] = scratch.cand_hi[i]
+					}
+					scratch.ex_lo_len[vs] = cl
+					scratch.ex_hi_len[vs] = ch
+					parent[v] = u
+					if !scratch.in_q[vs] {
+						scratch.in_q[vs] = true
+						scratch.q[q_tail] = vs
+						q_tail++
+						if q_tail == r_n {
+							q_tail = 0
+						}
+						q_len++
+					}
+				}
+			}
+		}
+	}
+	if q_len > 0 {
+		return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
+	}
+	return 0
+}
+
+fn bf_bound_tree(s int, reached []bool, dist []f64, parent []int, parent_w []f64, mut state []u8, mut order []int, mut stack []int, mut err_bnd []f64) !(int, bool) {
+	n := reached.len
+	mut has_ambiguous := false
+	state[s] = 2
+	order << s
+	err_bnd[s] = 0.0
+	for v := 0; v < n; v++ {
+		if !reached[v] || state[v] == 2 {
+			continue
+		}
+		mut cur := v
+		for state[cur] == 0 {
+			state[cur] = 1
+			stack << cur
+			p := parent[cur]
+			if p < 0 || p >= n || !reached[p] {
+				return 1, false
+			}
+			cur = p
+		}
+		if state[cur] == 1 {
+			return 1, false
+		}
+		for stack.len > 0 {
+			node := stack[stack.len - 1]
+			stack.delete_last()
+			state[node] = 2
+			order << node
+			p := parent[node]
+			w := parent_w[node]
+			if !math.is_finite(w) {
+				return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
+			}
+			if !math.is_finite(dist[p]) || !math.is_finite(dist[node]) {
+				return 1, false
+			}
+			if err_bnd[p] < 0.0 || math.abs(dist[p]) > 1e307 || math.abs(w) > 1e307 {
+				err_bnd[node] = -1.0
+				has_ambiguous = true
+				continue
+			}
+			nd := dist[p] + w
+			if !math.is_finite(nd) {
+				err_bnd[node] = -1.0
+				has_ambiguous = true
+				continue
+			}
+			vv := nd - dist[p]
+			e_sum := (dist[p] - (nd - vv)) + (w - vv)
+			if !math.is_finite(e_sum) {
+				err_bnd[node] = -1.0
+				has_ambiguous = true
+				continue
+			}
+			d_diff := dist[node] - nd
+			v2 := d_diff - dist[node]
+			e_diff := (dist[node] - (d_diff - v2)) + (-nd - v2)
+			if !math.is_finite(d_diff) || !math.is_finite(e_diff) {
+				err_bnd[node] = -1.0
+				has_ambiguous = true
+				continue
+			}
+			mut raw := err_bnd[p] + math.abs(e_sum) + math.abs(d_diff) + math.abs(e_diff)
+			if raw > 0.0 {
+				raw = raw * (1.0 + 1e-12) + 5e-324
+			}
+			if !math.is_finite(raw) {
+				err_bnd[node] = -1.0
+				has_ambiguous = true
+				continue
+			}
+			err_bnd[node] = raw
+		}
+	}
+	return 0, has_ambiguous
+}
+
+fn (g &CsrGraph) bf_check_tree_edge_bounds(ctx &bctx.Context, reached []bool, dist []f64, parent []int, parent_w []f64, err_bnd []f64) !(int, bool) {
+	n := g.n_nodes
+	mut has_ambiguous := false
+	for u := 0; u < n; u++ {
+		if !reached[u] {
+			continue
+		}
+		if (u & 1023) == 0 {
+			check_ctx(ctx)!
+		}
+		start := g.offsets.at(u)!
+		end := g.offsets.at(u + 1)!
+		for e := start; e < end; e++ {
+			v := g.neighbors.at(e)!
+			w := g.weights.at(e)!
+			if !math.is_finite(w) {
+				return errors.new_literal(err_overflow, .invalid_input, 'shortest path cost overflow')
+			}
+			if v == u && w < 0.0 {
+				return errors.new_literal(err_negative_cycle, .conflict, 'source-reachable negative weight cycle detected')
+			}
+			if !reached[v] {
+				return 1, false
+			}
+			if u == parent[v] && w == parent_w[v] {
+				continue
+			}
+			if math.abs(dist[u]) > 1e307 || math.abs(w) > 1e307 {
+				has_ambiguous = true
+				break
+			}
+			nd := dist[u] + w
+			if !math.is_finite(nd) || nd < dist[v] {
+				has_ambiguous = true
+				break
+			}
+			vv := nd - dist[u]
+			e_edge := (dist[u] - (nd - vv)) + (w - vv)
+			if !math.is_finite(e_edge) {
+				has_ambiguous = true
+				break
+			}
+			tot_raw := err_bnd[u] + math.abs(e_edge) + err_bnd[v]
+			if tot_raw == 0.0 {
+				continue
+			}
+			diff_f64 := nd - dist[v]
+			diff_round := 2.220446049250313e-16 * (math.abs(nd) + math.abs(dist[v]))
+			tot_err := (tot_raw + diff_round) * (1.0 + 1e-12) + 5e-324
+			if !math.is_finite(diff_f64) || !math.is_finite(tot_err) || diff_f64 <= tot_err {
+				has_ambiguous = true
+				break
+			}
+		}
+		if has_ambiguous {
+			break
+		}
+	}
+	return 0, has_ambiguous
 }
