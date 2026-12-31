@@ -126,6 +126,7 @@ pub fn assemble_poisson_1d_into(prob Poisson1dProblem, mut dst []f64) !sparse.Cs
 	if !math.is_finite(inv_h) || !math.is_finite(inv_h2) || !math.is_finite(diag) || inv_h2 == 0.0 {
 		return errors.new_literal(err_overflow, .invalid_input, 'poisson 1d grid spacing squared overflows or underflows to zero')
 	}
+	// vlint:allow(mem-into-direct-alloc): A stateful RHS callback cannot be replayed; stage its values until callbacks, boundary checks and matrix construction succeed.
 	mut rhs_tmp := []f64{len: n, init: 0.0}
 	defer {
 		unsafe { rhs_tmp.free() }
@@ -156,37 +157,9 @@ pub fn assemble_poisson_1d_into(prob Poisson1dProblem, mut dst []f64) !sparse.Cs
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite poisson 1d boundary contribution')
 	}
 
-	nnz := 3 * n - 2
-	mut rp := []int{len: n + 1, init: 0}
-	mut ci := []int{len: nnz, init: 0}
-	mut vals := []f64{len: nnz, init: 0.0}
-	defer {
-		unsafe {
-			rp.free()
-			ci.free()
-			vals.free()
-		}
+	csr := sparse.new_symmetric_tridiagonal_csr(n, diag, -inv_h2) or {
+		return map_sparse_err(err)
 	}
-	off := -inv_h2
-	mut pos := 0
-	for i := 0; i < n; i++ {
-		rp[i] = pos
-		if i > 0 {
-			ci[pos] = i - 1
-			vals[pos] = off
-			pos++
-		}
-		ci[pos] = i
-		vals[pos] = diag
-		pos++
-		if i < n - 1 {
-			ci[pos] = i + 1
-			vals[pos] = off
-			pos++
-		}
-	}
-	rp[n] = pos
-	csr := sparse.new_csr(n, n, rp, ci, vals, .reject) or { return map_sparse_err(err) }
 	for i := 0; i < n; i++ {
 		dst[i] = rhs_tmp[i]
 	}

@@ -656,6 +656,7 @@ pub fn (g &CsrGraph) bfs_distances_direction_optimizing_into(ctx &bctx.Context, 
 	if dst.len != g.n_nodes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'destination slice length must equal node_count')
 	}
+	// vlint:allow(mem-into-direct-alloc): Traversal may cancel or exceed the relaxation budget after writing distances; this API has no scratch parameter.
 	mut tmp_dist := []int{len: g.n_nodes, init: -1}
 	mut empty_parent := []int{}
 	defer {
@@ -683,6 +684,7 @@ pub fn (g &CsrGraph) bfs_distances_direction_optimizing_with_reverse_into(ctx &b
 	if dst.len != g.n_nodes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'destination slice length must equal node_count')
 	}
+	// vlint:allow(mem-into-direct-alloc): The immutable reverse index cannot hold mutable distances; stage them until the fallible traversal completes.
 	mut tmp_dist := []int{len: g.n_nodes, init: -1}
 	mut empty_parent := []int{}
 	defer {

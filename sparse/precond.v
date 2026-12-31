@@ -247,21 +247,39 @@ pub fn (p &Preconditioner) apply_into(r []f64, mut dst []f64, alias_policy memor
 	}
 	check_slice_overlap_f64(r, dst, alias_policy)!
 	validate_finite_slice(r, p.cfg.nan_policy)!
-	mut tmp := []f64{len: p.n, init: 0.0}
+	if p.cfg.kind == .identity {
+		unsafe { vmemmove(dst.data, r.data, p.n * int(sizeof(f64))) }
+		return
+	}
+	if p.cfg.kind == .jacobi {
+		if p.cfg.nan_policy == .reject {
+			for i in 0 .. p.n {
+				if !math.is_finite(r[i] * p.inv_diag.at(i)!) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite value under reject policy')
+				}
+			}
+		}
+		if f64_slices_overlap(r, dst) {
+			unsafe { vmemmove(dst.data, r.data, p.n * int(sizeof(f64))) }
+			for i in 0 .. p.n {
+				dst[i] *= p.inv_diag.at(i)!
+			}
+		} else {
+			for i in 0 .. p.n {
+				dst[i] = r[i] * p.inv_diag.at(i)!
+			}
+		}
+		return
+	}
+	staged := p.cfg.nan_policy == .reject || (r.data != dst.data && f64_slices_overlap(r, dst))
+	// vlint:allow(mem-into-direct-alloc): Triangular solves reuse prior outputs and can overflow mid-solve or clobber future RHS entries with shifted overlap.
+	mut tmp := if staged { []f64{len: p.n} } else { borrow_f64_dst(dst) }
 	defer {
-		unsafe { tmp.free() }
+		if staged {
+			unsafe { tmp.free() }
+		}
 	}
 	match p.cfg.kind {
-		.identity {
-			for i := 0; i < p.n; i++ {
-				tmp[i] = r[i]
-			}
-		}
-		.jacobi {
-			for i := 0; i < p.n; i++ {
-				tmp[i] = r[i] * p.inv_diag.at(i)!
-			}
-		}
 		.ssor {
 			for i := 0; i < p.n; i++ {
 				d_pos := p.diag_pos.at(i)!
@@ -303,13 +321,15 @@ pub fn (p &Preconditioner) apply_into(r []f64, mut dst []f64, alias_policy memor
 				tmp[i] = (tmp[i] - sum) / p.lu_vals.at(d_pos)!
 			}
 		}
-		.unset {
+		else {
 			return errors.new_literal(err_invalid_policy, .invalid_input, 'unset preconditioner kind')
 		}
 	}
-	validate_finite_slice(tmp, p.cfg.nan_policy)!
-	for i := 0; i < p.n; i++ {
-		dst[i] = tmp[i]
+	if staged {
+		validate_finite_slice(tmp, p.cfg.nan_policy)!
+		for i := 0; i < p.n; i++ {
+			dst[i] = tmp[i]
+		}
 	}
 }
 

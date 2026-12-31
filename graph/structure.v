@@ -845,6 +845,7 @@ pub fn (g &CsrGraph) bfs_distances_into(ctx &bctx.Context, source NodeId, mut fr
 	if frontier.max_nodes() < g.n_nodes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'frontier max_nodes smaller than graph node_count')
 	}
+	// vlint:allow(mem-into-direct-alloc): Legacy signature has no distance scratch; cancellation or frontier overflow must leave dst unchanged.
 	mut tmp_dist := []int{len: g.n_nodes, init: -1}
 	frontier.clear()
 	init_outcome := frontier.try_push(s) or {

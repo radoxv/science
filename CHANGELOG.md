@@ -4,6 +4,8 @@ All notable changes to `radoxv/science` are documented in this file.
 
 ## [Unreleased]
 
+- Reduce heap staging in sparse kernels without weakening error atomicity, and exercise concurrent reads of a shared graph under ThreadSanitizer.
+
 - Add zero-alloc additive BFS variants on `CsrGraph` (`science/graph/structure.v`)
   while keeping `bfs_distances_into` intact:
   - `bfs_distances_into_with_scratch(ctx, source, mut frontier, mut scratch, mut dst) !int`:

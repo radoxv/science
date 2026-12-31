@@ -69,6 +69,7 @@ preconditioners (`Preconditioner`).
   strictly ascending unique column indices per row and monotonic offsets
   (zero-entry `nnz == 0` matrices are valid and do not allocate entry buffers).
   Supports `new_csr(...) !`, `new_csr_from_dense(view, drop_tol, nan_policy) !`,
+  `new_symmetric_tridiagonal_csr(n, diagonal, off_diagonal) !` (finite constant coefficients),
   `get(row, col) !f64` ($O(\log \text{deg})$ binary search),
   `diagonal_into(mut dst) !`, `copy_row_into(mut dst_cols, mut dst_vals, row) !int`,
   `mul_vec_into(x, mut dst, cfg) !` (when `cfg.beta == 0.0` including `-0.0`,

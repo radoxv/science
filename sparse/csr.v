@@ -110,6 +110,67 @@ pub fn new_csr(rows int, cols int, row_ptr []int, col_idx []int, values []f64, n
 	}
 }
 
+// new_symmetric_tridiagonal_csr builds a square matrix with finite constant
+// diagonal and off-diagonal entries, including structurally stored zeros.
+pub fn new_symmetric_tridiagonal_csr(n int, diagonal f64, off_diagonal f64) !Csr {
+	ptr_len := checked_compressed_ptr_len(n)!
+	if u64(n) > (u64(max_int) - 2) / 3 {
+		return errors.new_literal(err_overflow, .invalid_input, 'tridiagonal entry count overflows')
+	}
+	if !math.is_finite(diagonal) || !math.is_finite(off_diagonal) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite tridiagonal entry')
+	}
+	nnz := 3 * n - 2
+	mut rp := alloc_buf[int](ptr_len)!
+	mut ok := false
+	defer {
+		if !ok {
+			rp.destroy()
+		}
+	}
+	mut ci := alloc_buf[int](nnz)!
+	defer {
+		if !ok {
+			ci.destroy()
+		}
+	}
+	mut values := alloc_buf[f64](nnz)!
+	defer {
+		if !ok {
+			values.destroy()
+		}
+	}
+	mut pos := 0
+	for r in 0 .. n {
+		rp.set(r, pos)!
+		if r > 0 {
+			ci.set(pos, r - 1)!
+			values.set(pos, off_diagonal)!
+			pos++
+		}
+		ci.set(pos, r)!
+		values.set(pos, diagonal)!
+		pos++
+		if r < n - 1 {
+			ci.set(pos, r + 1)!
+			values.set(pos, off_diagonal)!
+			pos++
+		}
+	}
+	rp.set(n, pos)!
+	ok = true
+	return Csr{
+		n_rows:      n
+		n_cols:      n
+		n_nnz:       nnz
+		row_ptr:     rp
+		col_idx:     ci
+		values:      values
+		has_entries: true
+		initialized: true
+	}
+}
+
 // new_csr_from_dense converts a 2D CPU `tensor.TensorView[f64]` into a Csr matrix,
 // dropping entries with `|v| <= drop_tol` (exact zeros when `drop_tol == 0.0`).
 pub fn new_csr_from_dense(view tensor.TensorView[f64], drop_tol f64, nan_policy kernels.NanPolicy) !Csr {
@@ -268,15 +329,12 @@ pub fn (m &Csr) diagonal_into(mut dst []f64) ! {
 	if dst.len != diag_len {
 		return errors.new_literal(err_shape_mismatch, .invalid_input, 'diagonal destination length mismatch')
 	}
-	mut tmp := []f64{len: diag_len, init: 0.0}
-	defer {
-		unsafe { tmp.free() }
+	// A constructed matrix is immutable: preflight all fallible reads before publishing.
+	for i := 0; i < diag_len; i++ {
+		_ = m.get(i, i)!
 	}
 	for i := 0; i < diag_len; i++ {
-		tmp[i] = m.get(i, i)!
-	}
-	for i := 0; i < diag_len; i++ {
-		dst[i] = tmp[i]
+		dst[i] = m.get(i, i)!
 	}
 }
 
@@ -322,47 +380,63 @@ pub fn (m &Csr) mul_vec_into(x []f64, mut dst []f64, cfg SpMvConfig) ! {
 	if use_beta {
 		validate_finite_slice(dst, cfg.nan_policy)!
 	}
-	mut tmp := []f64{len: m.n_rows, init: 0.0}
-	defer {
-		unsafe { tmp.free() }
+	if f64_slices_overlap(x, dst) && m.has_entries {
+		// vlint:allow(mem-into-direct-alloc): An earlier destination row can overwrite input needed by a later row; preserve all input until commit.
+		mut tmp := []f64{len: m.n_rows}
+		defer {
+			unsafe { tmp.free() }
+		}
+		for r in 0 .. m.n_rows {
+			tmp[r] = m.spmv_row(x, dst, r, cfg, use_beta)!
+		}
+		for r in 0 .. m.n_rows {
+			dst[r] = tmp[r]
+		}
+		return
+	}
+	if cfg.nan_policy == .reject {
+		for r in 0 .. m.n_rows {
+			_ = m.spmv_row(x, dst, r, cfg, use_beta)!
+		}
 	}
 	for r := 0; r < m.n_rows; r++ {
-		mut row_sum := 0.0
-		if m.has_entries {
-			start := m.row_ptr.at(r)!
-			end := m.row_ptr.at(r + 1)!
-			if cfg.fp_mode == .strict {
-				mut acc := numeric.new_accumulator(cfg.nan_policy)!
-				for k := start; k < end; k++ {
-					prod := m.values.at(k)! * x[m.col_idx.at(k)!]
-					if _ := acc.add(prod) {
-					} else {
-						errors.destroy_error(err)
-						return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite spmv product under reject policy')
-					}
-				}
-				row_sum = acc.sum() or {
+		dst[r] = m.spmv_row(x, dst, r, cfg, use_beta)!
+	}
+}
+
+fn (m &Csr) spmv_row(x []f64, dst []f64, r int, cfg SpMvConfig, use_beta bool) !f64 {
+	mut row_sum := 0.0
+	if m.has_entries {
+		start := m.row_ptr.at(r)!
+		end := m.row_ptr.at(r + 1)!
+		if cfg.fp_mode == .strict {
+			mut acc := numeric.new_accumulator(cfg.nan_policy)!
+			for k := start; k < end; k++ {
+				prod := m.values.at(k)! * x[m.col_idx.at(k)!]
+				if _ := acc.add(prod) {
+				} else {
 					errors.destroy_error(err)
-					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite spmv sum under reject policy')
-				}
-			} else {
-				for k := start; k < end; k++ {
-					row_sum += m.values.at(k)! * x[m.col_idx.at(k)!]
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite spmv product under reject policy')
 				}
 			}
+			row_sum = acc.sum() or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite spmv sum under reject policy')
+			}
+		} else {
+			for k := start; k < end; k++ {
+				row_sum += m.values.at(k)! * x[m.col_idx.at(k)!]
+			}
 		}
-		mut out_val := cfg.alpha * row_sum
-		if use_beta {
-			out_val += cfg.beta * dst[r]
-		}
-		if cfg.nan_policy == .reject && !math.is_finite(out_val) {
-			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite spmv output under reject policy')
-		}
-		tmp[r] = out_val
 	}
-	for r := 0; r < m.n_rows; r++ {
-		dst[r] = tmp[r]
+	mut out_val := cfg.alpha * row_sum
+	if use_beta {
+		out_val += cfg.beta * dst[r]
 	}
+	if cfg.nan_policy == .reject && !math.is_finite(out_val) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite spmv output under reject policy')
+	}
+	return out_val
 }
 
 // mul_vec allocates and returns `tensor.Tensor[f64]` holding `cfg.alpha * (m * x)`.
@@ -410,64 +484,59 @@ pub fn (m &Csr) mul_trans_vec_into(x []f64, mut dst []f64, cfg SpMvConfig) ! {
 	if use_beta {
 		validate_finite_slice(dst, cfg.nan_policy)!
 	}
-	mut tmp := []f64{len: m.n_cols, init: 0.0}
-	defer {
-		unsafe { tmp.free() }
+	output_error := 'non-finite transpose spmv output under reject policy'
+	if !m.has_entries {
+		spmv_empty_into(mut dst, cfg, output_error)!
+		return
 	}
-	if m.has_entries {
-		if cfg.fp_mode == .strict {
-			mut accs := []numeric.Accumulator{cap: m.n_cols}
-			defer {
-				unsafe { accs.free() }
-			}
-			for _ in 0 .. m.n_cols {
-				accs << numeric.new_accumulator(cfg.nan_policy)!
-			}
-			for r := 0; r < m.n_rows; r++ {
-				xr := x[r]
-				start := m.row_ptr.at(r)!
-				end := m.row_ptr.at(r + 1)!
-				for k := start; k < end; k++ {
-					c := m.col_idx.at(k)!
-					prod := m.values.at(k)! * xr
-					if _ := accs[c].add(prod) {
-					} else {
-						errors.destroy_error(err)
-						return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite transpose spmv product under reject policy')
-					}
-				}
-			}
-			for c := 0; c < m.n_cols; c++ {
-				tmp[c] = accs[c].sum() or {
+	if cfg.fp_mode == .strict {
+		// vlint:allow(mem-into-direct-alloc): Scatter needs private compensated sums per column to retain strict order and reject invalid products before writing dst.
+		mut accs := []numeric.Accumulator{cap: m.n_cols}
+		defer {
+			unsafe { accs.free() }
+		}
+		for _ in 0 .. m.n_cols {
+			accs << numeric.new_accumulator(cfg.nan_policy)!
+		}
+		for r := 0; r < m.n_rows; r++ {
+			xr := x[r]
+			start := m.row_ptr.at(r)!
+			end := m.row_ptr.at(r + 1)!
+			for k := start; k < end; k++ {
+				c := m.col_idx.at(k)!
+				prod := m.values.at(k)! * xr
+				if _ := accs[c].add(prod) {
+				} else {
 					errors.destroy_error(err)
-					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite transpose spmv sum under reject policy')
-				}
-			}
-		} else {
-			for r := 0; r < m.n_rows; r++ {
-				xr := x[r]
-				start := m.row_ptr.at(r)!
-				end := m.row_ptr.at(r + 1)!
-				for k := start; k < end; k++ {
-					c := m.col_idx.at(k)!
-					tmp[c] += m.values.at(k)! * xr
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite transpose spmv product under reject policy')
 				}
 			}
 		}
+		spmv_finish_strict(accs, mut dst, cfg, 'non-finite transpose spmv sum under reject policy',
+			output_error)!
+		return
 	}
-	for c := 0; c < m.n_cols; c++ {
-		mut out_val := cfg.alpha * tmp[c]
-		if use_beta {
-			out_val += cfg.beta * dst[c]
+	staged := cfg.nan_policy == .reject || use_beta || f64_slices_overlap(x, dst)
+	// vlint:allow(mem-into-direct-alloc): Scatter sums must not overwrite live input or beta operands, or leak partial results on non-finite output.
+	mut sums := if staged { []f64{len: m.n_cols} } else { borrow_f64_dst(dst) }
+	defer {
+		if staged {
+			unsafe { sums.free() }
 		}
-		if cfg.nan_policy == .reject && !math.is_finite(out_val) {
-			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite transpose spmv output under reject policy')
+	}
+	for c in 0 .. m.n_cols {
+		sums[c] = 0.0
+	}
+	for r := 0; r < m.n_rows; r++ {
+		xr := x[r]
+		start := m.row_ptr.at(r)!
+		end := m.row_ptr.at(r + 1)!
+		for k := start; k < end; k++ {
+			c := m.col_idx.at(k)!
+			sums[c] += m.values.at(k)! * xr
 		}
-		tmp[c] = out_val
 	}
-	for c := 0; c < m.n_cols; c++ {
-		dst[c] = tmp[c]
-	}
+	spmv_finish_approx(mut sums, mut dst, cfg, staged, output_error)!
 }
 
 // residual_l2 computes the overflow-safe Euclidean residual norm `||b - m * x||_2`.
