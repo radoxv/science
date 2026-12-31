@@ -4,6 +4,76 @@ import base.context as bctx
 import base.errors
 import base.resources
 import math
+import sync.stdatomic
+import time
+
+struct ConcurrentGraph {
+mut:
+	graph CsrGraph
+	ready u64
+}
+
+fn check_concurrent_bfs(g &CsrGraph, source int) !bool {
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut frontier := new_frontier(4, 4)!
+	defer {
+		frontier.destroy()
+	}
+	mut scratch := []int{len: 4}
+	mut dst := []int{len: 4}
+	defer {
+		unsafe {
+			scratch.free()
+			dst.free()
+		}
+	}
+	node := g.node(source)!
+	for _ in 0 .. 64 {
+		count := g.bfs_distances_into_with_scratch(&ctx, node, mut frontier, mut scratch, mut dst)!
+		if count != 3 - source || dst[3] != -1 {
+			return false
+		}
+		for i in 0 .. 3 {
+			if dst[i] != (if i < source { -1 } else { i - source }) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+fn concurrent_bfs(state &ConcurrentGraph, source int) bool {
+	stdatomic.add_u64(&state.ready, 1)
+	for stdatomic.load_u64(&state.ready) != 2 {
+		time.sleep(time.microsecond)
+	}
+	return check_concurrent_bfs(&state.graph, source) or {
+		errors.destroy_error(err)
+		false
+	}
+}
+
+fn test_concurrent_bfs_reads_shared_graph_with_private_workspaces() ! {
+	mut builder := new_graph_builder(strict_directed_builder_config(4, 2)!)!
+	defer {
+		builder.destroy()
+	}
+	builder.add_edge(0, 1, 1.0)!
+	builder.add_edge(1, 2, 1.0)!
+	mut state := &ConcurrentGraph{
+		graph: builder.build()!
+	}
+	a := spawn concurrent_bfs(state, 0)
+	b := spawn concurrent_bfs(state, 1)
+	ok_a := a.wait()
+	ok_b := b.wait()
+	state.graph.destroy()
+	unsafe { free(state) }
+	assert ok_a && ok_b
+}
 
 fn test_graph_config_validation_and_zero_values() {
 	bcfg := GraphBuilderConfig{}

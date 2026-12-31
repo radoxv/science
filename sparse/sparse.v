@@ -6,6 +6,7 @@ module sparse
 import base.errors
 import base.resources
 import kernels
+import kernels.numeric
 import math
 import memory
 
@@ -78,15 +79,92 @@ fn check_slice_overlap_f64(x []f64, dst []f64, policy memory.AliasPolicy) ! {
 	if policy == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset alias policy')
 	}
+	if policy == .forbid_overlap && f64_slices_overlap(x, dst) {
+		return errors.new_literal(err_overlap_denied, .conflict, 'overlapping x and dst denied by policy')
+	}
+}
+
+fn f64_slices_overlap(x []f64, dst []f64) bool {
 	if x.len == 0 || dst.len == 0 {
-		return
+		return false
 	}
 	x_start := u64(x.data)
 	dst_start := u64(dst.data)
-	x_end := x_start + u64(x.len) * u64(sizeof(f64))
-	dst_end := dst_start + u64(dst.len) * u64(sizeof(f64))
-	if x_start < dst_end && dst_start < x_end && policy == .forbid_overlap {
-		return errors.new_literal(err_overlap_denied, .conflict, 'overlapping x and dst denied by policy')
+	return if x_start <= dst_start {
+		dst_start - x_start < u64(x.len) * u64(sizeof(f64))
+	} else {
+		x_start - dst_start < u64(dst.len) * u64(sizeof(f64))
+	}
+}
+
+// Non-owning writable header for the duration of a kernel. Do not free or grow it.
+fn borrow_f64_dst(dst []f64) []f64 {
+	return array{
+		data:         dst.data
+		len:          dst.len
+		cap:          dst.len
+		element_size: int(sizeof(f64))
+	}
+}
+
+@[inline]
+fn spmv_scaled(sum f64, dst []f64, index int, cfg SpMvConfig) f64 {
+	mut value := cfg.alpha * sum
+	if cfg.beta != 0.0 {
+		value += cfg.beta * dst[index]
+	}
+	return value
+}
+
+fn spmv_empty_into(mut dst []f64, cfg SpMvConfig, output_error string) ! {
+	if cfg.nan_policy == .reject && cfg.beta != 0.0 {
+		for i in 0 .. dst.len {
+			if !math.is_finite(spmv_scaled(0.0, dst, i, cfg)) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, output_error)
+			}
+		}
+	}
+	for i in 0 .. dst.len {
+		dst[i] = spmv_scaled(0.0, dst, i, cfg)
+	}
+}
+
+fn spmv_strict_sum(acc numeric.Accumulator, sum_error string) !f64 {
+	return acc.sum() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_nan_or_inf, .invalid_input, sum_error)
+	}
+}
+
+fn spmv_finish_strict(accs []numeric.Accumulator, mut dst []f64, cfg SpMvConfig, sum_error string, output_error string) ! {
+	if cfg.nan_policy == .reject {
+		// Preserve sum error precedence over scaling errors.
+		for acc in accs {
+			_ = spmv_strict_sum(acc, sum_error)!
+		}
+		for i, acc in accs {
+			if !math.is_finite(spmv_scaled(spmv_strict_sum(acc, sum_error)!, dst, i, cfg)) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, output_error)
+			}
+		}
+	}
+	for i, acc in accs {
+		dst[i] = spmv_scaled(spmv_strict_sum(acc, sum_error)!, dst, i, cfg)
+	}
+}
+
+fn spmv_finish_approx(mut sums []f64, mut dst []f64, cfg SpMvConfig, staged bool, output_error string) ! {
+	for i in 0 .. sums.len {
+		value := spmv_scaled(sums[i], dst, i, cfg)
+		if cfg.nan_policy == .reject && !math.is_finite(value) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, output_error)
+		}
+		sums[i] = value
+	}
+	if staged {
+		for i in 0 .. dst.len {
+			dst[i] = sums[i]
+		}
 	}
 }
 

@@ -419,6 +419,56 @@ fn test_spmv_beta_zero_nan_overlap_and_dense_interop() {
 	}
 }
 
+fn test_sparse_output_preflight_and_shifted_overlap() ! {
+	mut a := new_symmetric_tridiagonal_csr(2, 4.0, -1.0)!
+	defer {
+		a.destroy()
+	}
+	mut csc := a.to_csc()!
+	defer {
+		csc.destroy()
+	}
+	mut overlapping := [2.0, 3.0, 99.0]
+	x_scale := [1.0, 4.0]
+	mut dst := [13.0, 17.0]
+	defer {
+		unsafe {
+			overlapping.free()
+			x_scale.free()
+			dst.free()
+		}
+	}
+	disjoint := strict_spmv_config()
+	overflow := SpMvConfig{
+		...disjoint
+		alpha: 1e308
+	}
+	if _ := a.mul_vec_into(x_scale, mut dst, overflow) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert dst[0] == 13.0 && dst[1] == 17.0
+	if _ := csc.mul_vec_into(x_scale, mut dst, overflow) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert dst[0] == 13.0 && dst[1] == 17.0
+	allow := SpMvConfig{
+		...disjoint
+		fp_mode:      .approx
+		nan_policy:   .propagate
+		alias_policy: .allow_overlap
+	}
+	x := unsafe { overlapping[..2] }
+	mut out := unsafe { overlapping[1..] }
+	a.mul_trans_vec_into(x, mut out, allow)!
+	assert overlapping[0] == 2.0 && overlapping[1] == 5.0 && overlapping[2] == 10.0
+}
+
 fn test_preconditioners_and_singular_pivots() {
 	// Tridiagonal SPD 3x3: diag=4, off=-1
 	rp := [0, 2, 5, 7]

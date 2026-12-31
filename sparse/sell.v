@@ -411,7 +411,7 @@ pub fn (m &SellMatrix) get(row int, col int) !f64 {
 }
 
 @[inline]
-fn finalize_sell_row(row_sum f64, orig_row int, dst_ptr &f64, mut tmp_ptr &f64, alpha f64, beta f64, use_beta bool, reject_nan bool) ! {
+fn finalize_sell_row(row_sum f64, orig_row int, dst_ptr &f64, tmp_ptr voidptr, alpha f64, beta f64, use_beta bool, reject_nan bool) ! {
 	mut out_val := alpha * row_sum
 	if use_beta {
 		out_val += beta * unsafe { dst_ptr[orig_row] }
@@ -419,8 +419,11 @@ fn finalize_sell_row(row_sum f64, orig_row int, dst_ptr &f64, mut tmp_ptr &f64, 
 	if reject_nan && !math.is_finite(out_val) {
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite sell spmv output under reject policy')
 	}
-	unsafe {
-		tmp_ptr[orig_row] = out_val
+	if tmp_ptr != unsafe { nil } {
+		unsafe {
+			mut out := &f64(tmp_ptr)
+			out[orig_row] = out_val
+		}
 	}
 }
 
@@ -445,7 +448,7 @@ fn neumaier_reject_step(sv f64, comp f64, prod f64) !(f64, f64) {
 	return t, nc
 }
 
-fn (m &SellMatrix) spmv_approx_c4(xp &f64, dp &f64, mut tp &f64, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool, reject_nan bool) ! {
+fn (m &SellMatrix) spmv_approx_c4(xp &f64, dp &f64, tp voidptr, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool, reject_nan bool) ! {
 	n := m.n_rows
 	alpha := cfg.alpha
 	beta := cfg.beta
@@ -496,22 +499,22 @@ fn (m &SellMatrix) spmv_approx_c4(xp &f64, dp &f64, mut tp &f64, sp &int, minp &
 			o1 := if m.has_perm { unsafe { pp[r0 + 1] } } else { r0 + 1 }
 			o2 := if m.has_perm { unsafe { pp[r0 + 2] } } else { r0 + 2 }
 			o3 := if m.has_perm { unsafe { pp[r0 + 3] } } else { r0 + 3 }
-			finalize_sell_row(a0, o0, dp, mut tp, alpha, beta, use_beta, reject_nan)!
-			finalize_sell_row(a1, o1, dp, mut tp, alpha, beta, use_beta, reject_nan)!
-			finalize_sell_row(a2, o2, dp, mut tp, alpha, beta, use_beta, reject_nan)!
-			finalize_sell_row(a3, o3, dp, mut tp, alpha, beta, use_beta, reject_nan)!
+			finalize_sell_row(a0, o0, dp, tp, alpha, beta, use_beta, reject_nan)!
+			finalize_sell_row(a1, o1, dp, tp, alpha, beta, use_beta, reject_nan)!
+			finalize_sell_row(a2, o2, dp, tp, alpha, beta, use_beta, reject_nan)!
+			finalize_sell_row(a3, o3, dp, tp, alpha, beta, use_beta, reject_nan)!
 		} else {
 			vals := [a0, a1, a2, a3]!
 			for lane := 0; lane < 4 && r0 + lane < n; lane++ {
 				orig := if m.has_perm { unsafe { pp[r0 + lane] } } else { r0 + lane }
-				finalize_sell_row(vals[lane], orig, dp, mut tp, alpha, beta, use_beta,
+				finalize_sell_row(vals[lane], orig, dp, tp, alpha, beta, use_beta,
 					reject_nan)!
 			}
 		}
 	}
 }
 
-fn (m &SellMatrix) spmv_approx_c8(xp &f64, dp &f64, mut tp &f64, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool, reject_nan bool) ! {
+fn (m &SellMatrix) spmv_approx_c8(xp &f64, dp &f64, tp voidptr, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool, reject_nan bool) ! {
 	n := m.n_rows
 	alpha := cfg.alpha
 	beta := cfg.beta
@@ -584,12 +587,12 @@ fn (m &SellMatrix) spmv_approx_c8(xp &f64, dp &f64, mut tp &f64, sp &int, minp &
 		vals := [a0, a1, a2, a3, a4, a5, a6, a7]!
 		for lane := 0; lane < 8 && r0 + lane < n; lane++ {
 			orig := if m.has_perm { unsafe { pp[r0 + lane] } } else { r0 + lane }
-			finalize_sell_row(vals[lane], orig, dp, mut tp, alpha, beta, use_beta, reject_nan)!
+			finalize_sell_row(vals[lane], orig, dp, tp, alpha, beta, use_beta, reject_nan)!
 		}
 	}
 }
 
-fn (m &SellMatrix) spmv_approx_generic(xp &f64, dp &f64, mut tp &f64, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool, reject_nan bool) ! {
+fn (m &SellMatrix) spmv_approx_generic(xp &f64, dp &f64, tp voidptr, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool, reject_nan bool) ! {
 	n := m.n_rows
 	c := m.c_height
 	alpha := cfg.alpha
@@ -626,12 +629,12 @@ fn (m &SellMatrix) spmv_approx_generic(xp &f64, dp &f64, mut tp &f64, sp &int, m
 		}
 		for lane := 0; lane < c && r0 + lane < n; lane++ {
 			orig := if m.has_perm { unsafe { pp[r0 + lane] } } else { r0 + lane }
-			finalize_sell_row(acc[lane], orig, dp, mut tp, alpha, beta, use_beta, reject_nan)!
+			finalize_sell_row(acc[lane], orig, dp, tp, alpha, beta, use_beta, reject_nan)!
 		}
 	}
 }
 
-fn (m &SellMatrix) spmv_strict_reject_c4(xp &f64, dp &f64, mut tp &f64, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool) ! {
+fn (m &SellMatrix) spmv_strict_reject_c4(xp &f64, dp &f64, tp voidptr, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool) ! {
 	n := m.n_rows
 	alpha := cfg.alpha
 	beta := cfg.beta
@@ -680,12 +683,12 @@ fn (m &SellMatrix) spmv_strict_reject_c4(xp &f64, dp &f64, mut tp &f64, sp &int,
 		vals := [s0 + c0, s1 + c1, s2 + c2, s3 + c3]!
 		for lane := 0; lane < 4 && r0 + lane < n; lane++ {
 			orig := if m.has_perm { unsafe { pp[r0 + lane] } } else { r0 + lane }
-			finalize_sell_row(vals[lane], orig, dp, mut tp, alpha, beta, use_beta, true)!
+			finalize_sell_row(vals[lane], orig, dp, tp, alpha, beta, use_beta, true)!
 		}
 	}
 }
 
-fn (m &SellMatrix) spmv_strict_reject_generic(xp &f64, dp &f64, mut tp &f64, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool) ! {
+fn (m &SellMatrix) spmv_strict_reject_generic(xp &f64, dp &f64, tp voidptr, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool) ! {
 	n := m.n_rows
 	c := m.c_height
 	alpha := cfg.alpha
@@ -722,24 +725,18 @@ fn (m &SellMatrix) spmv_strict_reject_generic(xp &f64, dp &f64, mut tp &f64, sp 
 		}
 		for lane := 0; lane < c && r0 + lane < n; lane++ {
 			orig := if m.has_perm { unsafe { pp[r0 + lane] } } else { r0 + lane }
-			finalize_sell_row(sums[lane] + comps[lane], orig, dp, mut tp, alpha, beta,
+			finalize_sell_row(sums[lane] + comps[lane], orig, dp, tp, alpha, beta,
 				use_beta, true)!
 		}
 	}
 }
 
-fn (m &SellMatrix) spmv_strict_propagate(xp &f64, dp &f64, mut tp &f64, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool) ! {
+fn (m &SellMatrix) spmv_strict_propagate(xp &f64, dp &f64, tp voidptr, sp &int, minp &int, maxp &int, rlp &int, pp &int, cp &i32, vp &f64, cfg SpMvConfig, use_beta bool) ! {
 	n := m.n_rows
 	c := m.c_height
 	alpha := cfg.alpha
 	beta := cfg.beta
-	mut accs := []numeric.Accumulator{cap: c}
-	defer {
-		unsafe { accs.free() }
-	}
-	for _ in 0 .. c {
-		accs << numeric.new_accumulator(.propagate)!
-	}
+	mut accs := [max_sell_slice_height]numeric.Accumulator{}
 	for s := 0; s < m.n_slices; s++ {
 		base := unsafe { sp[s] }
 		min_l := unsafe { minp[s] }
@@ -768,7 +765,7 @@ fn (m &SellMatrix) spmv_strict_propagate(xp &f64, dp &f64, mut tp &f64, sp &int,
 		for lane := 0; lane < c && r0 + lane < n; lane++ {
 			orig := if m.has_perm { unsafe { pp[r0 + lane] } } else { r0 + lane }
 			row_sum := accs[lane].sum()!
-			finalize_sell_row(row_sum, orig, dp, mut tp, alpha, beta, use_beta, false)!
+			finalize_sell_row(row_sum, orig, dp, tp, alpha, beta, use_beta, false)!
 		}
 	}
 }
@@ -791,28 +788,29 @@ pub fn (m &SellMatrix) mul_vec_into(x []f64, mut dst []f64, cfg SpMvConfig) ! {
 	if use_beta {
 		validate_finite_slice(dst, cfg.nan_policy)!
 	}
-	mut tmp := []f64{len: m.n_rows, init: 0.0}
-	defer {
-		unsafe { tmp.free() }
-	}
-	reject_nan := cfg.nan_policy == .reject
 	if !m.has_entries {
-		for r := 0; r < m.n_rows; r++ {
-			mut out_val := cfg.alpha * 0.0
-			if use_beta {
-				out_val += cfg.beta * dst[r]
-			}
-			if reject_nan && !math.is_finite(out_val) {
-				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite sell spmv output under reject policy')
-			}
-			tmp[r] = out_val
+		spmv_empty_into(mut dst, cfg, 'non-finite sell spmv output under reject policy')!
+		return
+	}
+	if f64_slices_overlap(x, dst) {
+		// vlint:allow(mem-into-direct-alloc): Publishing an earlier slice may overwrite inputs required by a later slice.
+		mut tmp := []f64{len: m.n_rows}
+		defer {
+			unsafe { tmp.free() }
 		}
-		for r := 0; r < m.n_rows; r++ {
+		m.spmv_rows(x, dst, tmp.data, cfg, use_beta)!
+		for r in 0 .. m.n_rows {
 			dst[r] = tmp[r]
 		}
 		return
 	}
+	if cfg.nan_policy == .reject {
+		m.spmv_rows(x, dst, unsafe { nil }, cfg, use_beta)!
+	}
+	m.spmv_rows(x, dst, dst.data, cfg, use_beta)!
+}
 
+fn (m &SellMatrix) spmv_rows(x []f64, dst []f64, tp voidptr, cfg SpMvConfig, use_beta bool) ! {
 	sp_v := m.slice_ptr.as_view()!
 	min_v := m.slice_min_len.as_view()!
 	max_v := m.slice_max_len.as_view()!
@@ -832,36 +830,32 @@ pub fn (m &SellMatrix) mul_vec_into(x []f64, mut dst []f64, cfg SpMvConfig) ! {
 	}
 	xp := unsafe { &f64(x.data) }
 	dp := unsafe { &f64(dst.data) }
-	mut tp := unsafe { &f64(tmp.data) }
+	reject_nan := cfg.nan_policy == .reject
 
 	if cfg.fp_mode == .strict {
 		if reject_nan {
 			if m.c_height == 4 {
-				m.spmv_strict_reject_c4(xp, dp, mut tp, sp, minp, maxp, rlp, pp, cp, vp,
+				m.spmv_strict_reject_c4(xp, dp, tp, sp, minp, maxp, rlp, pp, cp, vp,
 					cfg, use_beta)!
 			} else {
-				m.spmv_strict_reject_generic(xp, dp, mut tp, sp, minp, maxp, rlp, pp,
+				m.spmv_strict_reject_generic(xp, dp, tp, sp, minp, maxp, rlp, pp,
 					cp, vp, cfg, use_beta)!
 			}
 		} else {
-			m.spmv_strict_propagate(xp, dp, mut tp, sp, minp, maxp, rlp, pp, cp, vp, cfg,
+			m.spmv_strict_propagate(xp, dp, tp, sp, minp, maxp, rlp, pp, cp, vp, cfg,
 				use_beta)!
 		}
 	} else {
 		if m.c_height == 4 {
-			m.spmv_approx_c4(xp, dp, mut tp, sp, minp, maxp, rlp, pp, cp, vp, cfg, use_beta,
+			m.spmv_approx_c4(xp, dp, tp, sp, minp, maxp, rlp, pp, cp, vp, cfg, use_beta,
 				reject_nan)!
 		} else if m.c_height == 8 {
-			m.spmv_approx_c8(xp, dp, mut tp, sp, minp, maxp, rlp, pp, cp, vp, cfg, use_beta,
+			m.spmv_approx_c8(xp, dp, tp, sp, minp, maxp, rlp, pp, cp, vp, cfg, use_beta,
 				reject_nan)!
 		} else {
-			m.spmv_approx_generic(xp, dp, mut tp, sp, minp, maxp, rlp, pp, cp, vp, cfg,
+			m.spmv_approx_generic(xp, dp, tp, sp, minp, maxp, rlp, pp, cp, vp, cfg,
 				use_beta, reject_nan)!
 		}
-	}
-
-	for r := 0; r < m.n_rows; r++ {
-		dst[r] = tmp[r]
 	}
 }
 
@@ -910,90 +904,83 @@ pub fn (m &SellMatrix) mul_trans_vec_into(x []f64, mut dst []f64, cfg SpMvConfig
 	if use_beta {
 		validate_finite_slice(dst, cfg.nan_policy)!
 	}
-	mut tmp := []f64{len: m.n_cols, init: 0.0}
-	defer {
-		unsafe { tmp.free() }
+	output_error := 'non-finite sell transpose spmv output under reject policy'
+	if !m.has_entries {
+		spmv_empty_into(mut dst, cfg, output_error)!
+		return
 	}
-	if m.has_entries {
-		sp_v := m.slice_ptr.as_view()!
-		rl_v := m.row_len.as_view()!
-		ci_v := m.col_idx.as_view()!
-		va_v := m.values.as_view()!
-		sp := unsafe { &int(sp_v.raw_ptr()) }
-		rlp := unsafe { &int(rl_v.raw_ptr()) }
-		cp := unsafe { &i32(ci_v.raw_ptr()) }
-		vp := unsafe { &f64(va_v.raw_ptr()) }
-		mut ip := unsafe { &int(nil) }
-		if m.has_perm {
-			iv := m.inv_perm.as_view()!
-			ip = unsafe { &int(iv.raw_ptr()) }
+	sp_v := m.slice_ptr.as_view()!
+	rl_v := m.row_len.as_view()!
+	ci_v := m.col_idx.as_view()!
+	va_v := m.values.as_view()!
+	sp := unsafe { &int(sp_v.raw_ptr()) }
+	rlp := unsafe { &int(rl_v.raw_ptr()) }
+	cp := unsafe { &i32(ci_v.raw_ptr()) }
+	vp := unsafe { &f64(va_v.raw_ptr()) }
+	mut ip := unsafe { &int(nil) }
+	if m.has_perm {
+		iv := m.inv_perm.as_view()!
+		ip = unsafe { &int(iv.raw_ptr()) }
+	}
+	c_h := m.c_height
+	if cfg.fp_mode == .strict {
+		// vlint:allow(mem-into-direct-alloc): Scatter needs private compensated sums per column to retain strict order and reject invalid products before writing dst.
+		mut accs := []numeric.Accumulator{cap: m.n_cols}
+		defer {
+			unsafe { accs.free() }
 		}
-		c_h := m.c_height
-		if cfg.fp_mode == .strict {
-			mut accs := []numeric.Accumulator{cap: m.n_cols}
-			defer {
-				unsafe { accs.free() }
+		for _ in 0 .. m.n_cols {
+			accs << numeric.new_accumulator(cfg.nan_policy)!
+		}
+		for r := 0; r < m.n_rows; r++ {
+			xr := x[r]
+			pr := if m.has_perm { unsafe { ip[r] } } else { r }
+			rl := unsafe { rlp[pr] }
+			if rl == 0 {
+				continue
 			}
-			for _ in 0 .. m.n_cols {
-				accs << numeric.new_accumulator(cfg.nan_policy)!
-			}
-			for r := 0; r < m.n_rows; r++ {
-				xr := x[r]
-				pr := if m.has_perm { unsafe { ip[r] } } else { r }
-				rl := unsafe { rlp[pr] }
-				if rl == 0 {
-					continue
-				}
-				base := unsafe { sp[pr / c_h] } + (pr % c_h)
-				mut pos := base
-				for j := 0; j < rl; j++ {
-					col := int(unsafe { cp[pos] })
-					prod := unsafe { vp[pos] } * xr
-					if _ := accs[col].add(prod) {
-					} else {
-						errors.destroy_error(err)
-						return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite sell transpose spmv product under reject policy')
-					}
-					pos += c_h
-				}
-			}
-			for c := 0; c < m.n_cols; c++ {
-				tmp[c] = accs[c].sum() or {
+			mut pos := unsafe { sp[pr / c_h] } + (pr % c_h)
+			for j := 0; j < rl; j++ {
+				col := int(unsafe { cp[pos] })
+				prod := unsafe { vp[pos] } * xr
+				if _ := accs[col].add(prod) {
+				} else {
 					errors.destroy_error(err)
-					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite sell transpose spmv sum under reject policy')
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite sell transpose spmv product under reject policy')
 				}
-			}
-		} else {
-			for r := 0; r < m.n_rows; r++ {
-				xr := x[r]
-				pr := if m.has_perm { unsafe { ip[r] } } else { r }
-				rl := unsafe { rlp[pr] }
-				if rl == 0 {
-					continue
-				}
-				base := unsafe { sp[pr / c_h] } + (pr % c_h)
-				mut pos := base
-				for j := 0; j < rl; j++ {
-					col := int(unsafe { cp[pos] })
-					tmp[col] += unsafe { vp[pos] } * xr
-					pos += c_h
-				}
+				pos += c_h
 			}
 		}
+		spmv_finish_strict(accs, mut dst, cfg, 'non-finite sell transpose spmv sum under reject policy',
+			output_error)!
+		return
 	}
-	for c := 0; c < m.n_cols; c++ {
-		mut out_val := cfg.alpha * tmp[c]
-		if use_beta {
-			out_val += cfg.beta * dst[c]
+	staged := cfg.nan_policy == .reject || use_beta || f64_slices_overlap(x, dst)
+	// vlint:allow(mem-into-direct-alloc): Scatter sums must not overwrite live input or beta operands, or leak partial results on non-finite output.
+	mut sums := if staged { []f64{len: m.n_cols} } else { borrow_f64_dst(dst) }
+	defer {
+		if staged {
+			unsafe { sums.free() }
 		}
-		if cfg.nan_policy == .reject && !math.is_finite(out_val) {
-			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite sell transpose spmv output under reject policy')
+	}
+	for c in 0 .. m.n_cols {
+		sums[c] = 0.0
+	}
+	for r := 0; r < m.n_rows; r++ {
+		xr := x[r]
+		pr := if m.has_perm { unsafe { ip[r] } } else { r }
+		rl := unsafe { rlp[pr] }
+		if rl == 0 {
+			continue
 		}
-		tmp[c] = out_val
+		mut pos := unsafe { sp[pr / c_h] } + (pr % c_h)
+		for j := 0; j < rl; j++ {
+			col := int(unsafe { cp[pos] })
+			sums[col] += unsafe { vp[pos] } * xr
+			pos += c_h
+		}
 	}
-	for c := 0; c < m.n_cols; c++ {
-		dst[c] = tmp[c]
-	}
+	spmv_finish_approx(mut sums, mut dst, cfg, staged, output_error)!
 }
 
 // to_csr converts m back into an exact canonical `Csr` matrix without mutating m.

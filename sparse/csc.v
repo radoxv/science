@@ -172,64 +172,59 @@ pub fn (m &Csc) mul_vec_into(x []f64, mut dst []f64, cfg SpMvConfig) ! {
 	if use_beta {
 		validate_finite_slice(dst, cfg.nan_policy)!
 	}
-	mut tmp := []f64{len: m.n_rows, init: 0.0}
-	defer {
-		unsafe { tmp.free() }
+	output_error := 'non-finite csc spmv output under reject policy'
+	if !m.has_entries {
+		spmv_empty_into(mut dst, cfg, output_error)!
+		return
 	}
-	if m.has_entries {
-		if cfg.fp_mode == .strict {
-			mut accs := []numeric.Accumulator{cap: m.n_rows}
-			defer {
-				unsafe { accs.free() }
-			}
-			for _ in 0 .. m.n_rows {
-				accs << numeric.new_accumulator(cfg.nan_policy)!
-			}
-			for c := 0; c < m.n_cols; c++ {
-				xc := x[c]
-				start := m.col_ptr.at(c)!
-				end := m.col_ptr.at(c + 1)!
-				for k := start; k < end; k++ {
-					r := m.row_idx.at(k)!
-					prod := m.values.at(k)! * xc
-					if _ := accs[r].add(prod) {
-					} else {
-						errors.destroy_error(err)
-						return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite csc spmv product under reject policy')
-					}
-				}
-			}
-			for r := 0; r < m.n_rows; r++ {
-				tmp[r] = accs[r].sum() or {
+	if cfg.fp_mode == .strict {
+		// vlint:allow(mem-into-direct-alloc): Scatter needs private compensated sums per row to retain strict order and reject invalid products before writing dst.
+		mut accs := []numeric.Accumulator{cap: m.n_rows}
+		defer {
+			unsafe { accs.free() }
+		}
+		for _ in 0 .. m.n_rows {
+			accs << numeric.new_accumulator(cfg.nan_policy)!
+		}
+		for c := 0; c < m.n_cols; c++ {
+			xc := x[c]
+			start := m.col_ptr.at(c)!
+			end := m.col_ptr.at(c + 1)!
+			for k := start; k < end; k++ {
+				r := m.row_idx.at(k)!
+				prod := m.values.at(k)! * xc
+				if _ := accs[r].add(prod) {
+				} else {
 					errors.destroy_error(err)
-					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite csc spmv sum under reject policy')
-				}
-			}
-		} else {
-			for c := 0; c < m.n_cols; c++ {
-				xc := x[c]
-				start := m.col_ptr.at(c)!
-				end := m.col_ptr.at(c + 1)!
-				for k := start; k < end; k++ {
-					r := m.row_idx.at(k)!
-					tmp[r] += m.values.at(k)! * xc
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite csc spmv product under reject policy')
 				}
 			}
 		}
+		spmv_finish_strict(accs, mut dst, cfg, 'non-finite csc spmv sum under reject policy',
+			output_error)!
+		return
 	}
-	for r := 0; r < m.n_rows; r++ {
-		mut out_val := cfg.alpha * tmp[r]
-		if use_beta {
-			out_val += cfg.beta * dst[r]
+	staged := cfg.nan_policy == .reject || use_beta || f64_slices_overlap(x, dst)
+	// vlint:allow(mem-into-direct-alloc): Scatter sums must not overwrite live input or beta operands, or leak partial results on non-finite output.
+	mut sums := if staged { []f64{len: m.n_rows} } else { borrow_f64_dst(dst) }
+	defer {
+		if staged {
+			unsafe { sums.free() }
 		}
-		if cfg.nan_policy == .reject && !math.is_finite(out_val) {
-			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite csc spmv output under reject policy')
+	}
+	for r in 0 .. m.n_rows {
+		sums[r] = 0.0
+	}
+	for c := 0; c < m.n_cols; c++ {
+		xc := x[c]
+		start := m.col_ptr.at(c)!
+		end := m.col_ptr.at(c + 1)!
+		for k := start; k < end; k++ {
+			r := m.row_idx.at(k)!
+			sums[r] += m.values.at(k)! * xc
 		}
-		tmp[r] = out_val
 	}
-	for r := 0; r < m.n_rows; r++ {
-		dst[r] = tmp[r]
-	}
+	spmv_finish_approx(mut sums, mut dst, cfg, staged, output_error)!
 }
 
 // mul_vec allocates and returns `tensor.Tensor[f64]` holding `cfg.alpha * (m * x)`.
