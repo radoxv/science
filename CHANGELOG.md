@@ -4,6 +4,8 @@ All notable changes to `radoxv/science` are documented in this file.
 
 ## [Unreleased]
 
+- Add a fail-closed Linux CI gate requiring 45% line coverage in each executable library source file.
+
 - Split shortest-path dispatch and Bellman-Ford certification into private helpers without changing results or relaxation accounting.
 
 ## 0.3.2
