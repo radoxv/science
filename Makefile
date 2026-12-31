@@ -19,7 +19,15 @@ VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 FP_CFLAGS := -ffp-contract=off
 
-.PHONY: vmod-shim test fmt vet lsan lint tsan check check-ci-imports check-docs ext-probe drift-check drift-gate bridge-provenance countergreen check package clean
+# science.v only declares constants.
+COVERAGE_FILES := experiments/artifact.v experiments/experiments.v experiments/runner.v \
+	experiments/seed.v experiments/sweep.v graph/bfs_do.v graph/frontier.v graph/graph.v \
+	graph/matching.v graph/paths.v graph/structure.v interval/interval.v interval/ops.v \
+	interval/rounding.v interval/uncertainty.v solvers/bvp.v solvers/constrained.v \
+	solvers/linear.v solvers/ode.v solvers/solvers.v sparse/builder.v sparse/csc.v \
+	sparse/csr.v sparse/precond.v sparse/sell.v sparse/sparse.v
+
+.PHONY: vmod-shim test coverage fmt vet lsan lint tsan check check-ci-imports check-docs ext-probe drift-check drift-gate bridge-provenance countergreen check package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -27,6 +35,15 @@ vmod-shim:
 
 test: vmod-shim
 	V='$(V)' VFLAGS="-cflags '$(FP_CFLAGS)'" VMODULES='$(VMODULES_PATH)' python3 tools/test.py
+
+coverage: vmod-shim
+	rm -rf -- .build/cover
+	mkdir -p .build/cover
+	VMODULES='$(VMODULES_PATH)' '$(V)' -cflags '$(FP_CFLAGS)' -coverage .build/cover test $(wildcard *_test.v) $(MODULE_DIRS)
+	'$(V)' cover --json .build/cover/report.json .build/cover
+	@expected=(); for file in $(COVERAGE_FILES); do \
+		path=$$(realpath -e -- "$$file"); expected+=(--expect "$$path"); \
+	done; python3 tools/check_v_coverage.py .build/cover/report.json --fail-under 45 "$${expected[@]}"
 
 fmt:
 	'$(V)' fmt -verify $(FMT_TARGETS)
